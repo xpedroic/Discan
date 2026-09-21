@@ -1,0 +1,3 @@
+flet[cli,desktop]>=1.0
+pyinstaller>=6.0
+send2trash>=1.8
