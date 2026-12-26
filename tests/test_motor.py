@@ -199,6 +199,123 @@ class AvisosPapelera(ConCarpeta):
             self.avisos(["/x/a"], tamanos={"/x/a": 10})
 
 
+class Mover(ConCarpeta):
+    """Todo lo que cuelga de d/ se trata como otra unidad."""
+
+    def setUp(self):
+        super().setUp()
+        self.destino = os.path.join(self.base, "d")
+        p = mock.patch.object(
+            motor, "mismo_volumen",
+            lambda a, b: a.startswith(self.destino) == b.startswith(self.destino))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def mover(self, *rutas, **kw):
+        return motor.mover(rutas, self.destino, conservar_estructura=False, **kw)
+
+    def test_archivo_y_carpeta(self):
+        self.crear("o/c/sub/1")
+        c, a = os.path.join(self.base, "o", "c"), self.crear("o/a")
+        self.assertEqual(self.mover(a, c), ([a, c], []))
+        self.assertEqual(os.listdir(os.path.join(self.base, "o")), [])
+        self.assertTrue(os.path.exists(os.path.join(self.destino, "c", "sub", "1")))
+
+    def test_archivo_en_uso_no_deja_copia(self):
+        a = self.crear("o/a")
+        real = os.remove
+
+        def remove(r, *x, **k):
+            if os.path.basename(r) == "a" and os.sep + "o" + os.sep in r:
+                raise PermissionError(13, "en uso")
+            return real(r, *x, **k)
+
+        with mock.patch.object(motor.os, "remove", remove):
+            hechos, fallos = self.mover(a)
+        self.assertEqual((hechos, len(fallos)), ([], 1))
+        self.assertTrue(os.path.exists(a))
+        self.assertEqual(os.listdir(self.destino), [])
+
+    def test_carpeta_en_uso_queda_intacta(self):
+        for i in range(3):
+            self.crear(f"o/c/{i}")
+        c = os.path.join(self.base, "o", "c")
+        with mock.patch.object(motor.os, "rename",
+                               side_effect=PermissionError(13, "en uso")):
+            hechos, fallos = self.mover(c)
+        self.assertEqual((hechos, len(fallos)), ([], 1))
+        self.assertEqual(sorted(os.listdir(c)), ["0", "1", "2"])
+        self.assertEqual(os.listdir(self.destino), [])
+
+    def test_restos_sin_borrar_cuentan_como_movida(self):
+        self.crear("o/c/1")
+        c = os.path.join(self.base, "o", "c")
+        eventos = []
+        with mock.patch.object(motor, "_borrar_arbol",
+                               side_effect=PermissionError(13, "en uso")):
+            hechos, fallos = self.mover(
+                c, fin_archivo=lambda *e: eventos.append(e))
+        self.assertEqual((hechos, len(fallos)), ([c], 1))
+        self.assertEqual([e[1] for e in eventos], [True, False])
+        self.assertTrue(os.path.exists(os.path.join(self.destino, "c", "1")))
+
+    def test_hueco_solo_para_lo_que_cambia_de_unidad(self):
+        a, b = self.crear("o/a", b"x" * 500), self.crear("d/b", b"x" * 500)
+        with mock.patch.object(motor, "uso_disco", lambda r: (1000, 900, 100)):
+            self.assertEqual(self.mover(b), ([b], []))
+            with self.assertRaises(motor.ErrorAccion):
+                self.mover(a)
+
+
+class Papelera(ConCarpeta):
+    def test_lote_a_medias(self):
+        rutas = [self.crear(str(i)) for i in range(4)]
+
+        def enviar(x):
+            for r in x if isinstance(x, list) else [x]:
+                if r == rutas[2]:
+                    raise PermissionError(13, "en uso")
+                os.remove(r)
+
+        falta = os.path.join(self.base, "no-existe")
+        with mock.patch.object(motor, "send2trash", enviar):
+            hechos, fallos = motor.a_papelera(rutas + [falta])
+        self.assertEqual(hechos, [rutas[0], rutas[1], rutas[3]])
+        self.assertEqual(len(fallos), 2)
+
+
+class Recuperable(ConCarpeta):
+    def test_ni_bloqueados_ni_dos_veces(self):
+        a, b, c, d = (Archivo(r, 100, 1, 1)
+                      for r in ("/x/a", "/x/b", "/sis/c", "/x/d"))
+        with mock.patch.object(motor, "PROTEGIDAS_N", ["/sis"]):
+            self.assertEqual(motor.espacio_recuperable([[a, b, c]]), 100)
+            self.assertEqual(
+                motor.total_recuperable({"t": [b, d]}, [[a, b, c]]), 200)
+
+    def test_la_nube_no_ocupa(self):
+        n = Archivo("/x/n.bin", 100, 1, 1, motor.ATTR_OFFLINE)
+        self.assertEqual(motor.por_carpeta([n]), [])
+        self.assertEqual(motor.por_extension([n]), [])
+
+
+class Duplicados(ConCarpeta):
+    def test_informa_y_se_cancela_leyendo(self):
+        datos = b"q" * (3 << 20)
+        a, b = self.archivo("a", datos), self.archivo("b", datos)
+        avance = []
+        g = motor.duplicados([a, b], tam_min=1,
+                             al_leer=lambda n, t: avance.append((n, t)))
+        self.assertEqual(len(g), 1)
+        self.assertEqual(avance[-1], (6 << 20, 6 << 20))
+
+        avance.clear()
+        self.assertEqual(motor.duplicados(
+            [a, b], tam_min=1, al_leer=lambda n, t: avance.append(n),
+            cancelado=lambda: len(avance) >= 2), [])
+        self.assertEqual(len(avance), 2)
+
+
 class UnidadExtraible(unittest.TestCase):
     def probar(self, tipo):
         dll = mock.MagicMock()

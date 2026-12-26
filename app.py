@@ -27,7 +27,7 @@ I = ft.Icons
 # espacio recuperable, que es lo unico que el usuario viene a buscar.
 # --------------------------------------------------------------------------
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 FONDO = "#0F1116"
 PANEL = "#171A22"
@@ -391,7 +391,7 @@ class Discan:
         self.destino = ft.TextField(
             value=self.destino_sugerido(), height=40, text_size=12,
             content_padding=10, border_color=BORDE, focused_border_color=ACENTO,
-            color=TEXTO, expand=True, hint_text="Carpeta de destino",
+            color=TEXTO, expand=True, hint_text="Destino en otra unidad",
         )
         self.resumen_sel = ft.Text("Nada seleccionado", size=12, color=TENUE)
         self.boton_quitar = ft.TextButton(
@@ -502,7 +502,9 @@ class Discan:
         for u in motor.unidades_disponibles():
             if not u.upper().startswith("C"):
                 return os.path.join(u, "Archivado")
-        return os.path.join(str(Path.home()), "Archivado")
+        # Con una sola unidad no hay sugerencia buena: mover dentro del
+        # mismo disco no libera nada.
+        return ""
 
     def refrescar_discos(self) -> None:
         self.discos.controls = [barra_uso(u) for u in motor.unidades_disponibles()]
@@ -622,10 +624,23 @@ class Discan:
                 seguro_update(self.estado)
                 seguro_update(self.barra_op)
 
+            def progreso_lectura(leidos, total):
+                ahora = time.time()
+                if ahora - ultimo[0] < 0.25:
+                    return
+                ultimo[0] = ahora
+                self.estado.value = (f"Comprobando el contenido de los "
+                                     f"duplicados: {humano(leidos)} de "
+                                     f"{humano(total)}")
+                self.barra_op.value = min(1.0, leidos / max(total, 1))
+                seguro_update(self.estado)
+                seguro_update(self.barra_op)
+
             paso("Comparando duplicados")
             datos.grupos_dup = motor.duplicados(
                 archivos, al_progresar=progreso_dup,
-                cancelado=lambda: self.escaner.cancelado)
+                cancelado=lambda: self.escaner.cancelado,
+                al_leer=progreso_lectura)
 
             if self.escaner.cancelado:
                 self._fin_analisis(datos, cancelado=True)
@@ -993,10 +1008,8 @@ class Discan:
 
     def _resumen(self) -> None:
         r = self.datos.resultado
-        recuperable = (
-            motor.espacio_recuperable(self.datos.grupos_dup)
-            + sum(a.tam for lista in self.datos.basura.values() for a in lista)
-        )
+        recuperable = motor.total_recuperable(self.datos.basura,
+                                              self.datos.grupos_dup)
         self._titulos("Resumen", f"{len(r.archivos):,} archivos analizados")
 
         cifra = tarjeta(
@@ -1207,7 +1220,9 @@ class Discan:
                             else f"{p.dias_sin_actividad} dias sin usar")
                     detalle.append(ft.Row([
                         ft.Icon(icon=I.CLOSE, size=14, color=PELIGRO),
-                        ft.Text(f"Desinstala {p.nombre}", size=12, color=TEXTO,
+                        ft.Text(f"Desinstala {p.nombre}"
+                                + ("" if p.version in p.nombre
+                                   else f" ({p.version})"), size=12, color=TEXTO,
                                 expand=True, max_lines=1,
                                 overflow=ft.TextOverflow.ELLIPSIS),
                         ft.Text(dias, size=11, color=TENUE),
@@ -1422,6 +1437,11 @@ class Discan:
             return
         rutas = list(self.seleccion)
         total = humano(sum(self.seleccion.values()))
+        mismos = sum(motor.mismo_volumen(r, destino) for r in rutas)
+        avisos = []
+        if mismos:
+            avisos.append(f"{mismos} elementos ya estan en la unidad de "
+                          f"destino: moverlos no libera espacio.")
         self.confirmar(
             "Mover archivos",
             f"Se moveran {len(rutas)} elementos ({total}) a {destino}, "
@@ -1430,7 +1450,8 @@ class Discan:
             "Los programas instalados no deben moverse asi: desinstalalos y "
             "reinstalalos en la otra particion.",
             lambda: self._ejecutar("Moviendo archivos", motor.mover,
-                                   rutas, destino))
+                                   rutas, destino),
+            extra=avisos)
 
     def confirmar_deshacer(self, e=None) -> None:
         pares = list(self.movimientos)

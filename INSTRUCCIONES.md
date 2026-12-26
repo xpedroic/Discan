@@ -78,7 +78,12 @@ borraria el codigo fuente, y sobre cualquier carpeta que ya tenga archivos
 y no sea una instalacion anterior de Discan.
 
 Para quitarlo: Configuracion > Aplicaciones > Discan > Desinstalar, o el
-`desinstalar.bat` que queda dentro de la carpeta instalada.
+`desinstalar.bat` que queda dentro de la carpeta instalada. Solo borra los
+archivos del programa: si guardaste algo tuyo en esa carpeta, se queda.
+
+> **Si tienes la 1.3.0**, no uses su desinstalador si guardaste otras cosas
+> en su carpeta: la borraba entera. Instala antes la version nueva, que lo
+> sustituye por el corregido.
 
 ### Opcional: un instalador de un solo archivo
 
@@ -121,9 +126,10 @@ vuelve a construir.
 ejecutable que esta abierto. El instalador lo comprueba y avisa en vez de
 dejar la copia a medias.
 
-No hace falta desinstalar primero: el instalador deja la carpeta de
-destino identica a la recien construida y borra los restos de la version
-anterior, que mezclados con los nuevos daban cuelgues raros al arrancar.
+No hace falta desinstalar primero: el instalador deja `_internal` identica
+a la recien construida y borra de ella los restos de la version anterior,
+que mezclados con los nuevos daban cuelgues raros al arrancar. Lo demas que
+haya en la carpeta no se toca.
 
 ### Probar sin construir
 
@@ -408,7 +414,8 @@ obligaria a OneDrive a descargarlos enteros.
 | `instalar.bat` dice que no encuentra el .exe | No has ejecutado `construir.bat` antes |
 | `instalar.bat` dice que Discan esta abierto | Cierralo y repite: Windows no sobrescribe un .exe en uso |
 | `desinstalar.bat` dice que la carpeta no es una instalacion | Lo estas ejecutando desde el proyecto y no desde la carpeta instalada. Es la red de seguridad: ahi borraria el codigo fuente |
-| La carpeta sigue ahi despues de desinstalar | Algun archivo estaba abierto. Borrala a mano |
+| La carpeta sigue ahi despues de desinstalar | Contiene archivos que no son de Discan. Miralos antes de borrarla a mano |
+| Hay una carpeta `.discan-borrar` | Son restos del original de una carpeta que ya se movio entera. Compruebalo y borrala |
 | Hay archivos `.discan-parcial` sueltos | Una copia se corto a mitad. Borralos: el original sigue en su sitio |
 | El instalador de un solo archivo no se genera | Falta Inno Setup 6, que es opcional. Usa `instalar.bat` |
 | Error compilando: no encuentra `Spanish.isl` | Borra la seccion `[Languages]` de `instalador.iss` |
