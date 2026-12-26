@@ -1380,17 +1380,38 @@ class Discan:
     def papelera(self, e=None) -> None:
         if self.ocupado:
             return
-        rutas = list(self.seleccion)
+        # La seleccion es comun a todas las secciones: hay que comprobar que
+        # no se lleva por delante todas las copias de un duplicado.
+        salvadas = motor.ultimas_copias(self.seleccion, self.datos.grupos_dup)
+        rutas = [r for r in self.seleccion if r not in salvadas]
+        if not rutas:
+            self.aviso("Lo marcado es la ultima copia que queda de un "
+                       "duplicado. Si de verdad quieres borrarla, vuelve a "
+                       "analizar antes.", PELIGRO)
+            return
         # Si el volumen no tiene papelera, "va a la papelera" seria mentira.
-        avisos = motor.avisos_papelera(rutas)
+        avisos = motor.avisos_papelera(rutas, self.seleccion)
+        if salvadas:
+            nombres = [os.path.basename(r.rstrip("\\/"))
+                       for r in sorted(salvadas)]
+            lista = ", ".join(nombres[:3]) + (
+                f" y {len(nombres) - 3} mas" if len(nombres) > 3 else "")
+            avisos.insert(0, f"Se quedan sin borrar, para no perder todas las "
+                             f"copias de un duplicado: {lista}.")
+
+        def ejecutar():
+            # Fuera de la seleccion: si siguieran marcadas, un segundo clic
+            # borraria la unica copia que queda.
+            for r in salvadas:
+                self.seleccion.pop(r, None)
+            self._ejecutar("Enviando a la papelera", motor.a_papelera, rutas)
+
         self.confirmar(
             "Enviar a la papelera",
             f"Se moveran {len(rutas)} elementos a la papelera del sistema. "
             "Puedes recuperarlos desde alli mientras no la vacies. El espacio "
             "no queda libre hasta que la vacies.",
-            lambda: self._ejecutar("Enviando a la papelera",
-                                   motor.a_papelera, rutas),
-            extra=avisos)
+            ejecutar, extra=avisos)
 
     def mover(self, e=None) -> None:
         if self.ocupado:
@@ -1540,6 +1561,11 @@ class Discan:
                 # Lo procesado desaparece de los datos, asi que no puede volver
                 # a seleccionarse ni contarse en las estadisticas.
                 fuera = set(hechos)
+                carpetas = {t.ruta for t in self.datos.restos} & fuera
+                if carpetas and self.datos.resultado:
+                    # Con una carpeta se va todo lo que tenia dentro.
+                    fuera.update(a.ruta for a in self.datos.resultado.archivos
+                                 if motor.esta_en(a.ruta, carpetas))
                 for r in hechos:
                     self.seleccion.pop(r, None)
                 d = self.datos

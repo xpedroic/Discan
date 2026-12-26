@@ -410,13 +410,32 @@ BASES_CACHE_N = [_norm(b) for b in BASES_CACHE]
 MARCAS_DESCARGAS = ("downloads", "descargas", "telechargements", "download")
 EXT_INSTALADOR = {".exe", ".msi", ".msix", ".appx"}
 EXT_REGISTRO = {".log", ".dmp", ".etl", ".chk", ".tmp", ".old", ".temp"}
-# Una descarga a medias no se puede abrir por definicion, asi que es la
-# unica familia que sigue valiendo en cualquier carpeta del disco.
-EXT_INCOMPLETO = {".crdownload", ".part", ".partial", ".download", ".!ut"}
+# .crdownload solo lo usa Chrome y su familia, asi que vale en cualquier
+# carpeta. Las demas extensiones las comparten otros programas (una pieza
+# de CAD puede ser .part) y solo cuentan sueltas en Descargas. Las de
+# torrent (.!ut) no estan a proposito: esas descargas si se reanudan.
+EXT_INCOMPLETO = {".crdownload"}
+EXT_INCOMPLETO_DESCARGAS = {".part", ".partial", ".download"}
+DIAS_INCOMPLETO = 7
 
 
-def _es_descargas_n(rn: str) -> bool:
-    return any(p in MARCAS_DESCARGAS for p in rn.split("/")[:-1])
+def _suelto_en_descargas_n(rn: str) -> bool:
+    """True si el archivo esta directamente en Descargas.
+
+    Lo que hay en subcarpetas no cuenta: suele ser un programa portable
+    descomprimido o algo que el usuario ha ordenado a mano.
+    """
+    partes = rn.split("/")
+    return len(partes) > 1 and partes[-2] in MARCAS_DESCARGAS
+
+
+def _parece_instalador(nombre: str, ext: str) -> bool:
+    """Un .exe suelto puede ser un programa portable; exige que lo diga."""
+    if ext != ".exe":
+        return ext in EXT_INSTALADOR
+    if "unins" in nombre or "desinstal" in nombre:
+        return False
+    return any(m in nombre for m in ("setup", "install", "instala"))
 
 
 def _categoria_basura_n(rn: str, ext: str, dias: int) -> str | None:
@@ -440,11 +459,14 @@ def _categoria_basura_n(rn: str, ext: str, dias: int) -> str | None:
                 return CAT_CACHE
             break
 
-    if ext in EXT_INCOMPLETO and dias >= 1:
-        # El margen de un dia evita cargarse una descarga en curso.
+    suelto = _suelto_en_descargas_n(rn)
+    if dias >= DIAS_INCOMPLETO and (
+            ext in EXT_INCOMPLETO
+            or (suelto and ext in EXT_INCOMPLETO_DESCARGAS)):
+        # El margen evita cargarse una descarga en curso o en pausa.
         return CAT_RESTOS
 
-    if ext in EXT_INSTALADOR and _es_descargas_n(rn) and dias > 90:
+    if suelto and dias > 90 and _parece_instalador(rn.rsplit("/", 1)[-1], ext):
         return CAT_INSTALADORES
 
     return None
@@ -468,11 +490,11 @@ DESCRIPCION_BASURA = {
         "las carpetas de temporales y de volcados. Solo sirven para "
         "diagnosticar un problema en el momento en que ocurrio.",
     CAT_RESTOS:
-        "Descargas que se cortaron a mitad. No se pueden abrir ni reanudar: "
-        "hay que volver a bajarlas.",
+        "Descargas del navegador que se cortaron a mitad y llevan mas de una "
+        "semana paradas. No se pueden abrir: hay que volver a bajarlas.",
     CAT_INSTALADORES:
-        "Instaladores .exe y .msi en Descargas sin tocar desde hace mas de "
-        "tres meses. El programa ya esta instalado; esto es solo la caja.",
+        "Instaladores sueltos en Descargas sin tocar desde hace mas de tres "
+        "meses. Son solo la caja: borrarlos no desinstala ningun programa.",
 }
 
 
@@ -769,10 +791,68 @@ def duplicados(archivos: list[Archivo], tam_min: int = 5 * 1024 * 1024,
         for g in iguales:
             g = _sin_enlaces_duros(g)
             if len(g) > 1:
+                g.sort(key=_prioridad_conservar)   # la primera se conserva
                 finales.append(g)
 
     finales.sort(key=lambda g: g[0].tam * (len(g) - 1), reverse=True)
     return finales
+
+
+def _prioridad_conservar(a: Archivo) -> int:
+    """Menor = mejor candidata a quedarse. La copia que se conserva no puede
+    ser la que esta en temporales o suelta en Descargas."""
+    if clasificar_basura(a):
+        return 2
+    return 1 if _suelto_en_descargas_n(_norm(a.ruta)) else 0
+
+
+def _cubierta_por(ruta: str, seleccion_n: dict[str, str]) -> str | None:
+    """Elemento de la seleccion que se llevaria `ruta` por delante: ella
+    misma o una carpeta que la contiene. Claves ya normalizadas."""
+    n = _norm(ruta)
+    while n:
+        if n in seleccion_n:
+            return seleccion_n[n]
+        n = n.rpartition("/")[0]
+    return None
+
+
+def esta_en(ruta: str, rutas) -> bool:
+    """True si `ruta` es alguna de `rutas` o cuelga de una de ellas."""
+    return _cubierta_por(ruta, {_norm(r): r for r in rutas}) is not None
+
+
+def ultimas_copias(rutas, grupos: list[list[Archivo]]) -> set[str]:
+    """Elementos de `rutas` que hay que dejar fuera de un borrado para que
+    no desaparezcan todas las copias de un duplicado.
+
+    La seleccion es comun a todas las secciones, asi que bloquear la copia
+    buena solo en Duplicados no basta: se podia marcar desde otra lista. Se
+    comprueba en el momento de borrar y mirando el disco, porque la copia
+    que se daba por conservada puede haber desaparecido desde el analisis.
+    """
+    seleccion_n = {_norm(r): r for r in rutas}
+    fuera: set[str] = set()
+    for grupo in grupos:
+        cubiertas = [(a, _cubierta_por(a.ruta, seleccion_n)) for a in grupo]
+        if not any(c for _a, c in cubiertas):
+            continue
+        # Si todas son basura reconocida, perderlas todas no importa.
+        if all(clasificar_basura(a) for a in grupo):
+            continue
+        def sigue(a: Archivo) -> bool:
+            try:
+                return os.path.getsize(a.ruta) == a.tam
+            except OSError:
+                return False
+
+        # `c in fuera`: ya se salva por otro grupo (una carpeta, p. ej.).
+        if any((c is None or c in fuera) and sigue(a) for a, c in cubiertas):
+            continue
+        vivas = [(a, c) for a, c in cubiertas if c is not None and sigue(a)]
+        if vivas:
+            fuera.add(min(vivas, key=lambda x: _prioridad_conservar(x[0]))[1])
+    return fuera
 
 
 def espacio_recuperable(grupos: list[list[Archivo]]) -> int:
@@ -882,12 +962,21 @@ _RUIDO = re.compile(
 
 
 def _nombre_familia(nombre: str) -> str:
-    """Quita numeros y adornos para que 'Python 3.8' y 'Python 3.12'
-    acaben siendo la misma cosa."""
+    """Quita versiones y adornos para que 'Python 3.8' y 'Python 3.12'
+    acaben siendo la misma cosa.
+
+    Un numero con puntos es una version. Uno suelto suele ser parte del
+    nombre ('Far Cry 3' y 'Far Cry 5' son juegos distintos), asi que se
+    conserva: mejor no avisar de una repetida que recomendar quitar un
+    programa que no lo es.
+    """
     n = nombre.lower()
     n = re.sub(r"[\(\)\[\]\-_,]", " ", n)
-    n = re.sub(r"\d+(\.\d+)*", " ", n)
+    n = re.sub(r"\d+(\.\d+)+", " ", n)
     n = _RUIDO.sub(" ", n)
+    if any(marca in n for marca in FAMILIAS_QUE_CONVIVEN):
+        # Aqui agrupar de mas es inofensivo: solo sirve para decir "no tocar".
+        n = re.sub(r"\d+", " ", n)
     return " ".join(n.split())
 
 
@@ -966,16 +1055,44 @@ DELATORES = (".kdbx", ".wallet", ".key", ".pem", ".ppk", ".sav", ".save",
              ".sqlite", ".db", ".pst", ".ost", ".dat.bak")
 
 
-def _tiene_delatores(carpeta: str, limite: int = 600) -> bool:
-    mirados = 0
-    for raiz, _d, ficheros in os.walk(carpeta):
+def _inspeccionar_resto(carpeta: str, dias_min: int) -> Resto | None:
+    """Recorre la carpeta ENTERA. None si algo dentro se ha usado hace menos
+    de `dias_min` dias, o si no hay ningun archivo con el que juzgar.
+
+    Antes se miraba solo una muestra, y un archivo de hoy (o un llavero de
+    claves) que quedase fuera de ella pasaba desapercibido. Mirarlo todo
+    sale barato: en una carpeta viva se para en el primer archivo reciente,
+    y las demas habia que recorrerlas igualmente para saber lo que ocupan.
+    """
+    corte = _AHORA - dias_min * 86400
+    reciente = 0.0
+    total = 0
+    delator = False
+    sin_leer: list[OSError] = []
+    for raiz, _d, ficheros in os.walk(carpeta, onerror=sin_leer.append):
         for f in ficheros:
             if os.path.splitext(f)[1].lower() in DELATORES:
-                return True
-            mirados += 1
-            if mirados >= limite:
-                return False
-    return False
+                delator = True
+            try:
+                st = os.stat(os.path.join(raiz, f), follow_symlinks=False)
+            except OSError as exc:
+                sin_leer.append(exc)
+                continue
+            uso = max(st.st_mtime, st.st_atime)
+            if uso > corte:
+                return None
+            reciente = max(reciente, uso)
+            total += st.st_size
+    if reciente == 0:
+        return None
+    avisos = []
+    if delator:
+        avisos.append("contiene archivos que parecen datos tuyos "
+                      "(partidas, claves o bases de datos)")
+    if sin_leer:
+        avisos.append("no se ha podido leer entera: puede haber algo mas dentro")
+    return Resto(carpeta, total, int((_AHORA - reciente) / 86400),
+                 "; ".join(avisos))
 
 
 def restos_de_programas(dias_min: int = 365,
@@ -1022,14 +1139,9 @@ def restos_de_programas(dias_min: int = 365,
                 continue
             if any(f in nombre or nombre in f for f in firmas):
                 continue
-            dias = _dias_sin_actividad(e.path, muestra=120)
-            if dias < dias_min:
-                continue
-            aviso = ""
-            if _tiene_delatores(e.path):
-                aviso = ("contiene archivos que parecen datos tuyos "
-                         "(partidas, claves o bases de datos)")
-            sospechosas.append(Resto(e.path, _tam_carpeta(e.path), dias, aviso))
+            resto = _inspeccionar_resto(e.path, dias_min)
+            if resto:
+                sospechosas.append(resto)
 
     sospechosas.sort(key=lambda r: r.tam, reverse=True)
     return sospechosas
@@ -1053,6 +1165,7 @@ def _tam_carpeta(carpeta: str) -> int:
 # justo lo que mas espacio suele tener y lo mas seguro de vaciar. Se
 # consulta con la API de Windows, que da el dato exacto al instante.
 
+_DRIVE_REMOVABLE = 2
 _DRIVE_REMOTE = 4
 _SHERB_NOCONFIRMATION = 0x01
 _SHERB_NOPROGRESSUI = 0x02
@@ -1114,8 +1227,8 @@ def _sistema_archivos(raiz: str) -> str:
 def papelera_disponible(ruta: str) -> bool:
     """False si en ese volumen send2trash borraria de forma definitiva.
 
-    Las unidades de red y los sistemas FAT/exFAT no tienen papelera: lo que
-    mandes alli desaparece sin vuelta atras, y el programa promete lo
+    Las unidades de red, las extraibles (memorias USB y tarjetas, aunque
+    sean NTFS) y los sistemas FAT/exFAT no tienen papelera: lo que mandes alli desaparece sin vuelta atras, y el programa promete lo
     contrario. Mas vale avisar antes.
     """
     if not ES_WINDOWS:
@@ -1128,39 +1241,60 @@ def papelera_disponible(ruta: str) -> bool:
         tipo = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(raiz))
     except (AttributeError, OSError):
         return True
-    if tipo == _DRIVE_REMOTE:
+    if tipo in (_DRIVE_REMOVABLE, _DRIVE_REMOTE):
         return False
     fs = _sistema_archivos(raiz).upper()
     return not fs or fs.startswith("NTFS") or fs.startswith("REFS")
 
 
-def avisos_papelera(rutas) -> list[str]:
-    """Casos en los que "va a la papelera" no seria verdad."""
-    avisos: list[str] = []
-    volumenes: dict[str, int] = {}
+CUOTA_PAPELERA = 0.05      # por defecto ronda el 5% del volumen
+
+
+def avisos_papelera(rutas, tamanos: dict[str, int] | None = None) -> list[str]:
+    """Casos en los que "va a la papelera" no seria verdad.
+
+    `tamanos` evita volver a medir lo que ya se midio en el analisis. Lo que
+    no este ahi se mide, carpetas enteras incluidas.
+    """
+    tamanos = tamanos or {}
+    volumenes: dict[str, list[tuple[str, int]]] = {}
     for r in rutas:
         unidad = os.path.splitdrive(os.path.abspath(r))[0] or "/"
-        volumenes[unidad] = volumenes.get(unidad, 0) + 1
+        tam = tamanos[r] if r in tamanos else tam_de(r)
+        volumenes.setdefault(unidad, []).append((r, tam))
 
-    for unidad, cuantos in volumenes.items():
-        if not papelera_disponible(unidad + os.sep if ES_WINDOWS else unidad):
+    avisos: list[str] = []
+    for unidad, elementos in volumenes.items():
+        raiz = unidad + os.sep if ES_WINDOWS else unidad
+        if not papelera_disponible(raiz):
             avisos.append(
-                f"{unidad} no tiene papelera (unidad de red o FAT/exFAT): "
-                f"esos {cuantos} elementos se borrarian de forma definitiva.")
-
-    # Un archivo mas grande que la cuota de la papelera se elimina sin
-    # preguntar. La cuota por defecto ronda el 5% del volumen.
-    for r in rutas:
-        try:
-            tam = os.path.getsize(r)
-        except OSError:
+                f"{unidad} no tiene papelera (unidad de red, extraible o "
+                f"FAT/exFAT): esos {len(elementos)} elementos se borrarian de "
+                f"forma definitiva.")
             continue
-        total = uso_disco(os.path.splitdrive(os.path.abspath(r))[0] + os.sep)[0]
-        if total and tam > total * 0.05:
+
+        cuota = uso_disco(raiz)[0] * CUOTA_PAPELERA
+        if not cuota:
+            continue
+        # Lo que no cabe por si solo se elimina sin pasar por la papelera.
+        enormes = [(r, t) for r, t in elementos if t > cuota]
+        if enormes:
+            r, t = max(enormes, key=lambda x: x[1])
+            nombre = os.path.basename(r.rstrip("\\/"))
+            otros = f" y {len(enormes) - 1} mas" if len(enormes) > 1 else ""
+            verbo = "pueden" if len(enormes) > 1 else "puede"
             avisos.append(
-                f"{os.path.basename(r)} ({humano(tam)}) puede superar la "
-                f"capacidad de la papelera y borrarse de forma definitiva.")
-    return avisos[:6]
+                f"{nombre} ({humano(t)}){otros} {verbo} superar la capacidad "
+                f"de la papelera y borrarse de forma definitiva.")
+        # Y lo que cabe, si la llena, expulsa a lo mas antiguo.
+        resto = sum(t for _r, t in elementos if t <= cuota)
+        dentro = papelera_info(raiz)[0]
+        if resto and resto + dentro > cuota:
+            avisos.append(
+                f"En {unidad} la papelera no tiene sitio para todo "
+                f"({humano(resto)} nuevos y {humano(dentro)} que ya hay "
+                f"dentro): Windows puede eliminar para siempre lo mas antiguo.")
+    return avisos
 
 
 # --------------------------------------------------------------------------

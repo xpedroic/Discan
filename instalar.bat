@@ -58,12 +58,31 @@ echo Carpeta de instalacion propuesta: !DESTINO!
 set "RESP="
 set /p "RESP=Pulsa Enter para aceptar, o escribe otra ruta: "
 if not "!RESP!"=="" set "DESTINO=!RESP!"
+echo.
+
+REM ---- El programa va siempre en una carpeta propia --------------------
+REM  La copia de mas abajo borra del destino todo lo que no sea Discan. Si
+REM  alguien escribe D:\Juegos hay que instalar en D:\Juegos\Discan, nunca
+REM  encima de sus juegos.
+set "DESTINO=!DESTINO:"=!"
+for %%i in ("%DESTINO%\.") do set "DESTINO=%%~fi"
 if "!DESTINO:~-1!"=="\" set "DESTINO=!DESTINO:~0,-1!"
+for %%i in ("%DESTINO%") do set "HOJA=%%~nxi"
+if /i not "!HOJA!"=="%NOMBRE%" set "DESTINO=!DESTINO!\%NOMBRE%"
+echo Se instalara en: !DESTINO!
 echo.
 
 REM ---- Nunca instalar encima de la carpeta del proyecto ----------------
-if /i "!DESTINO!"=="%~dp0" goto mismaCarpeta
+if /i "!DESTINO!"=="%ORIGEN%" goto mismaCarpeta
 if exist "!DESTINO!\construir.bat" goto mismaCarpeta
+if exist "!DESTINO!\instalar.bat" goto mismaCarpeta
+
+REM ---- Ni encima de una carpeta con cosas que no son de Discan ---------
+if exist "!DESTINO!\%NOMBRE%.exe" goto destinoValido
+set "OCUPADA="
+for /f "delims=" %%f in ('dir /b /a "%DESTINO%" 2^>nul') do set "OCUPADA=1"
+if defined OCUPADA goto carpetaAjena
+:destinoValido
 
 REM ---- Copiar ---------------------------------------------------------
 REM  /MIR y no /E: con /E los archivos de una version anterior se quedaban
@@ -127,8 +146,15 @@ echo.
 goto fin
 
 :mismaCarpeta
-echo ERROR: el destino es la carpeta del proyecto.
-echo Elige otra ruta: instalar encima del codigo fuente lo borraria.
+echo ERROR: el destino es la carpeta del proyecto o la descomprimida.
+echo Elige otra ruta: instalar encima borraria los archivos originales.
+goto fin
+
+:carpetaAjena
+echo ERROR: "!DESTINO!"
+echo ya existe y contiene archivos que no son de una instalacion de %NOMBRE%.
+echo Instalar ahi los borraria, asi que no se ha tocado nada.
+echo Elige otra ruta, o vacia tu esa carpeta si no te hace falta.
 
 :fin
 echo.

@@ -1,0 +1,221 @@
+"""Reglas que evitan perder datos. Ejecutar desde la raiz del proyecto:
+
+    python -m unittest discover tests
+"""
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import motor
+from motor import Archivo, Programa
+
+DIA = 86400
+
+
+class ConCarpeta(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = os.path.realpath(tmp.name)
+        # La propia carpeta de pruebas vive en temporales, que es basura.
+        for nombre in ("RAICES_BASURA_N", "BASES_CACHE_N", "PROTEGIDAS_N"):
+            p = mock.patch.object(motor, nombre, [])
+            p.start()
+            self.addCleanup(p.stop)
+        motor.refrescar_reloj()
+
+    def crear(self, rel, datos=b"x", dias=0):
+        ruta = os.path.join(self.base, *rel.split("/"))
+        os.makedirs(os.path.dirname(ruta), exist_ok=True)
+        with open(ruta, "wb") as f:
+            f.write(datos)
+        t = time.time() - dias * DIA
+        os.utime(ruta, (t, t))
+        return ruta
+
+    def archivo(self, rel, datos=b"x" * 100, dias=0):
+        ruta = self.crear(rel, datos, dias)
+        t = time.time() - dias * DIA
+        return Archivo(ruta, len(datos), t, t)
+
+
+class Basura(unittest.TestCase):
+    CASOS = [
+        # ruta, dias, categoria esperada
+        (r"D:\Descargas\MiPortable\programa.exe", 400, None),
+        (r"D:\Descargas\programa.exe", 400, None),
+        (r"D:\Descargas\uninstall.exe", 400, None),
+        (r"D:\Descargas\Cosas\setup.exe", 400, None),
+        (r"D:\Descargas\Firefox Setup 120.exe", 400, motor.CAT_INSTALADORES),
+        (r"D:\Descargas\Firefox Setup 120.exe", 30, None),
+        (r"D:\Downloads\paquete.msi", 400, motor.CAT_INSTALADORES),
+        (r"D:\Trabajo\pieza.part", 400, None),
+        (r"D:\Descargas\video.mp4.part", 400, motor.CAT_RESTOS),
+        (r"D:\Descargas\video.mp4.part", 2, None),
+        (r"D:\Descargas\peli.mkv.!ut", 400, None),
+        (r"D:\Otra\video.crdownload", 400, motor.CAT_RESTOS),
+        (r"D:\Otra\video.crdownload", 2, None),
+        (r"D:\Proyectos\temp\salida.log", 400, None),
+        (r"C:\Users\ana\AppData\Local\Temp\x.bin", 0, motor.CAT_TEMP),
+    ]
+
+    def test_tabla(self):
+        raices = [("c:/users/ana/appdata/local/temp", motor.CAT_TEMP)]
+        with mock.patch.object(motor, "RAICES_BASURA_N", raices), \
+                mock.patch.object(motor, "BASES_CACHE_N", []):
+            for ruta, dias, esperada in self.CASOS:
+                with self.subTest(ruta=ruta, dias=dias):
+                    self.assertEqual(
+                        motor.evaluar(ruta, dias=dias)[2], esperada)
+
+
+class Versiones(unittest.TestCase):
+    def grupos(self, *nombres):
+        return motor.versiones_repetidas(
+            [Programa(n, version=v, editor="X") for n, v in nombres])
+
+    def test_programas_distintos_con_numero_en_el_nombre(self):
+        self.assertEqual(
+            self.grupos(("Far Cry 3", "1.5"), ("Far Cry 5", "1.0")), [])
+
+    def test_misma_cosa_en_dos_versiones(self):
+        g, = self.grupos(("Python 3.8.10 (64-bit)", "3.8.10150.0"),
+                         ("Python 3.12.1 (64-bit)", "3.12.1150.0"))
+        self.assertEqual(g["conservar"].nombre, "Python 3.12.1 (64-bit)")
+        self.assertFalse(g["convive"])
+
+    def test_las_que_conviven_siguen_agrupadas(self):
+        g, = self.grupos(("Microsoft Visual C++ 2013 Redistributable", "12.0"),
+                         ("Microsoft Visual C++ 2022 Redistributable", "14.0"))
+        self.assertTrue(g["convive"])
+
+
+class UltimasCopias(ConCarpeta):
+    def test_todas_marcadas_salva_una(self):
+        a, b = self.archivo("docs/f"), self.archivo("Descargas/f")
+        self.assertEqual(
+            motor.ultimas_copias([b.ruta, a.ruta], [[b, a]]), {a.ruta})
+
+    def test_si_queda_una_no_estorba(self):
+        a, b = self.archivo("docs/f"), self.archivo("otra/f")
+        self.assertEqual(motor.ultimas_copias([b.ruta], [[a, b]]), set())
+
+    def test_la_conservada_ya_no_existe(self):
+        a, b = self.archivo("docs/f"), self.archivo("otra/f")
+        os.remove(a.ruta)
+        self.assertEqual(motor.ultimas_copias([b.ruta], [[a, b]]), {b.ruta})
+
+    def test_la_conservada_ha_cambiado(self):
+        a, b = self.archivo("docs/f"), self.archivo("otra/f")
+        self.crear("docs/f", b"otra cosa")
+        self.assertEqual(motor.ultimas_copias([b.ruta], [[a, b]]), {b.ruta})
+
+    def test_copia_dentro_de_una_carpeta_marcada(self):
+        a, b = self.archivo("resto/sub/f"), self.archivo("Descargas/f")
+        carpeta = os.path.join(self.base, "resto")
+        self.assertEqual(
+            motor.ultimas_copias([carpeta, b.ruta], [[a, b]]), {carpeta})
+
+    def test_carpeta_de_nombre_parecido_no_cuenta(self):
+        a, b = self.archivo("resto2/f"), self.archivo("otra/f")
+        carpeta = os.path.join(self.base, "resto")
+        self.assertEqual(
+            motor.ultimas_copias([carpeta, b.ruta], [[a, b]]), set())
+
+    def test_si_todas_son_basura_se_pueden_perder(self):
+        a, b = self.archivo("t/f"), self.archivo("t/g")
+        with mock.patch.object(motor, "RAICES_BASURA_N",
+                               [(motor._norm(self.base), motor.CAT_TEMP)]):
+            self.assertEqual(
+                motor.ultimas_copias([a.ruta, b.ruta], [[a, b]]), set())
+
+    def test_duplicados_no_conserva_la_de_descargas(self):
+        b, a = self.archivo("Descargas/f"), self.archivo("docs/f")
+        g, = motor.duplicados([b, a], tam_min=1)
+        self.assertEqual([x.ruta for x in g], [a.ruta, b.ruta])
+
+
+class Restos(ConCarpeta):
+    def test_un_archivo_reciente_entre_muchos_viejos(self):
+        for i in range(300):
+            self.crear(f"r/a/{i}", dias=800)
+        self.crear("r/a/z/reciente")
+        self.assertIsNone(
+            motor._inspeccionar_resto(os.path.join(self.base, "r"), 365))
+
+    def test_delator_entre_muchos(self):
+        for i in range(700):
+            self.crear(f"r/{i}", dias=800)
+        self.crear("r/z/claves.kdbx", dias=800)
+        r = motor._inspeccionar_resto(os.path.join(self.base, "r"), 365)
+        self.assertIn("datos tuyos", r.aviso)
+        self.assertEqual(r.tam, 701)
+        self.assertGreaterEqual(r.dias, 799)
+
+    def test_carpeta_vacia(self):
+        self.assertIsNone(motor._inspeccionar_resto(self.base, 365))
+
+
+class AvisosPapelera(ConCarpeta):
+    """Volumen de 100.000 bytes: la papelera admite unos 5.000."""
+
+    def avisos(self, rutas, dentro=0, disponible=True, **kw):
+        with mock.patch.object(motor, "uso_disco", lambda r: (100_000, 0, 0)), \
+                mock.patch.object(motor, "papelera_disponible",
+                                  lambda r: disponible), \
+                mock.patch.object(motor, "papelera_info", lambda r: (dentro, 1)):
+            return motor.avisos_papelera(rutas, **kw)
+
+    def test_cabe(self):
+        self.assertEqual(self.avisos([self.crear("a", b"x" * 1000)]), [])
+
+    def test_carpeta_enorme(self):
+        for i in range(6):
+            self.crear(f"c/{i}", b"x" * 1000)
+        aviso, = self.avisos([os.path.join(self.base, "c")])
+        self.assertIn("forma definitiva", aviso)
+
+    def test_muchos_pequenos(self):
+        rutas = [self.crear(str(i), b"x" * 1000) for i in range(6)]
+        aviso, = self.avisos(rutas)
+        self.assertIn("lo mas antiguo", aviso)
+
+    def test_cuenta_lo_que_ya_hay_dentro(self):
+        self.assertEqual(
+            len(self.avisos([self.crear("a", b"x" * 1000)], dentro=4500)), 1)
+
+    def test_sin_papelera(self):
+        aviso, = self.avisos([self.crear("a")], disponible=False)
+        self.assertIn("no tiene papelera", aviso)
+
+    def test_usa_los_tamanos_ya_medidos(self):
+        with mock.patch.object(motor, "tam_de", side_effect=AssertionError):
+            self.avisos(["/x/a"], tamanos={"/x/a": 10})
+
+
+class UnidadExtraible(unittest.TestCase):
+    def probar(self, tipo):
+        dll = mock.MagicMock()
+        dll.kernel32.GetDriveTypeW.return_value = tipo
+        with mock.patch.object(motor, "ES_WINDOWS", True), \
+                mock.patch.object(motor.ctypes, "windll", dll, create=True), \
+                mock.patch.object(motor.os.path, "splitdrive",
+                                  lambda r: ("E:", "\\x")), \
+                mock.patch.object(motor, "_sistema_archivos", lambda r: "NTFS"):
+            return motor.papelera_disponible("E:\\x")
+
+    def test_usb_ntfs_no_tiene_papelera(self):
+        self.assertFalse(self.probar(2))
+
+    def test_disco_fijo_ntfs_si(self):
+        self.assertTrue(self.probar(3))
+
+
+if __name__ == "__main__":
+    unittest.main()

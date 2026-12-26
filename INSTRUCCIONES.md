@@ -21,6 +21,7 @@ Analizador de espacio en disco. Todo local, sin conexion ni cuentas.
 | `instalar.bat` | Instala el programa: lo copia, crea el acceso directo y lo registra en Windows | Nunca |
 | `desinstalar.bat` | Lo quita todo | Nunca |
 | `instalador.iss` | Opcional: receta para empaquetarlo en un solo `.exe` de instalacion | Nunca |
+| `tests/` | Comprobaciones de las reglas que evitan perder datos | Al cambiar reglas de `motor.py` |
 | `README.md` | Portada del repositorio en GitHub | Al publicar una version nueva |
 | `LICENSE` | Licencia MIT | Nunca |
 | `.gitignore` | Lo que no se sube a GitHub (`.venv`, `dist`, `publicar`...) | Nunca |
@@ -68,10 +69,13 @@ otro programa.
 Por defecto propone `C:\Program Files\Discan`. Si en C: quedan menos de
 2 GB libres propone la unidad fija con mas espacio, que suele ser justo lo
 que hace falta en el ordenador donde uno instala un limpiador de disco.
-Cualquier otra ruta vale: escribela y listo.
+Cualquier otra ruta vale: escribela y listo. Si no acaba en `Discan` se
+crea dentro una carpeta con ese nombre (`D:\Programas` se convierte en
+`D:\Programas\Discan`).
 
 El instalador **se niega a instalar sobre la carpeta del proyecto**, que
-borraria el codigo fuente.
+borraria el codigo fuente, y sobre cualquier carpeta que ya tenga archivos
+y no sea una instalacion anterior de Discan.
 
 Para quitarlo: Configuracion > Aplicaciones > Discan > Desinstalar, o el
 `desinstalar.bat` que queda dentro de la carpeta instalada.
@@ -130,6 +134,12 @@ python app.py
 ```
 
 Arranca en segundos. Construye solo cuando quieras congelar una version.
+
+Y antes de construir, pasa los tests:
+
+```
+python -m unittest discover tests
+```
 
 ---
 
@@ -286,9 +296,14 @@ parecido**:
 - **Una carpeta tuya llamada `temp` o `cache` no cuenta.** Un `.log` de
   tus proyectos tampoco. Solo cuentan dentro de esas raices.
 - Las unicas excepciones que valen en cualquier punto del disco son las
-  descargas cortadas (`.crdownload`, `.part`, `.partial`) con mas de un
-  dia de antiguedad —el margen evita cargarse una descarga en curso— y los
-  instaladores en Descargas sin tocar desde hace mas de tres meses.
+  descargas cortadas de Chrome (`.crdownload`) con mas de una semana de
+  antiguedad; el margen evita cargarse una descarga en curso o en pausa.
+- Sueltos en Descargas, no en subcarpetas, cuentan tambien los `.part`,
+  `.partial` y `.download` de mas de una semana, y los instaladores sin
+  tocar desde hace mas de tres meses. Un `.exe` solo cuenta si su nombre
+  dice que es un instalador (`setup`, `install`...): si no, puede ser un
+  programa portable.
+- Los torrents a medias (`.!ut`) no cuentan nunca: se pueden reanudar.
 
 Si quieres anadir una ubicacion nueva, editala en `_raices_basura()` o en
 `_bases_cache()` de `motor.py`, no en una lista de subcadenas. Una regla
@@ -337,10 +352,15 @@ desde el Explorador. Hasta entonces no se libera ni un byte.
 - **No borra directamente**: todo va a la papelera del sistema. Con dos
   excepciones que no dependen de Discan sino de Windows, y que el programa
   detecta y te avisa antes de continuar:
-  - en **unidades de red y en discos FAT32/exFAT** no hay papelera, asi
-    que ahi el borrado es definitivo;
-  - un archivo **mas grande que la capacidad de la papelera** se elimina
-    sin preguntar.
+  - en **unidades de red, memorias USB y discos FAT32/exFAT** no hay
+    papelera, asi que ahi el borrado es definitivo;
+  - un archivo o carpeta **mas grande que la capacidad de la papelera** se
+    elimina sin preguntar, y si el conjunto la llena, Windows elimina lo
+    mas antiguo que hubiera dentro. La capacidad se estima en el 5% del
+    disco, que es el valor habitual.
+- **No borra todas las copias de un duplicado a la vez**, aunque las marques
+  desde secciones distintas: deja una fuera y te dice cual. La excepcion es
+  cuando todas son basura reconocida.
 - **No toca `C:\Windows` ni `Archivos de programa`**, ni `Package Cache`
   de ProgramData, ni `AppData\Local\Packages`, ni la carpeta `Recovery`:
   estan bloqueados y rechaza cualquier accion sobre ellos. **El resto de
@@ -399,9 +419,8 @@ obligaria a OneDrive a descargarlos enteros.
 
 Por orden de utilidad, para cuando te apetezca seguir:
 
-1. **Tests** de `motor.evaluar()` y `motor._categoria_basura()` con una
-   tabla de rutas de ejemplo. En un programa que borra archivos es la hora
-   mejor invertida de todas.
+1. **Mas tests.** `tests/` cubre las reglas que evitan perder datos; falta
+   casi todo lo demas, empezando por `motor.mover()`.
 2. **Lista de exclusiones** editable por el usuario y guardada entre
    sesiones (carpetas que nunca se analizan ni se ofrecen).
 3. **Avisar si el navegador esta abierto** antes de tocar su cache.
