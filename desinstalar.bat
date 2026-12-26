@@ -15,11 +15,10 @@ if errorlevel 1 (
 )
 
 REM ======================================================================
-REM  Red de seguridad. Este script borra su propia carpeta de forma
-REM  recursiva, elevado y sin papelera. Si alguien lo ejecuta desde el
-REM  Escritorio, desde la raiz de una unidad o desde la carpeta del
-REM  proyecto, se llevaria por delante todo lo que haya alli. Antes de
-REM  tocar nada comprobamos que esto es de verdad una instalacion.
+REM  Red de seguridad. Este script borra elevado y sin papelera, asi que
+REM  antes de tocar nada comprobamos que esto es de verdad una instalacion.
+REM  Y aun asi NUNCA borra la carpeta entera, solo los archivos que puso
+REM  instalar.bat: la 1.3.0 dejaba instalar en una carpeta compartida.
 REM ======================================================================
 
 if "%DESTINO:~-1%"==":" goto noEsInstalacion
@@ -41,9 +40,19 @@ echo ============================================
 echo   Desinstalador de %NOMBRE%
 echo ============================================
 echo.
-echo Se va a borrar por completo esta carpeta:
+echo Se va a quitar %NOMBRE% de esta carpeta:
 echo   %DESTINO%
 echo.
+echo Solo se borra lo que puso el instalador. Si guardaste ahi algo tuyo,
+echo se queda donde esta.
+echo.
+
+tasklist /fi "imagename eq %NOMBRE%.exe" 2>nul | find /i "%NOMBRE%.exe" >nul
+if not errorlevel 1 (
+    echo ERROR: %NOMBRE% esta abierto. Cierralo y vuelve a intentarlo.
+    pause
+    exit /b 1
+)
 
 set "RESP="
 set /p "RESP=Escribe S para continuar: "
@@ -54,46 +63,78 @@ if /i not "!RESP!"=="S" (
 )
 
 echo.
+echo Borrando el programa...
+REM  El "cd" es imprescindible: un proceso no puede borrar la carpeta en la
+REM  que esta situado.
+cd /d "%SystemRoot%"
+REM  El .exe va el ultimo: si algo falla antes, se puede volver a ejecutar
+REM  este desinstalador, que exige que el .exe siga ahi.
+if exist "%DESTINO%\_internal" rmdir /s /q "%DESTINO%\_internal"
+if exist "%DESTINO%\_internal" goto noSePudo
+if exist "%DESTINO%\INSTRUCCIONES.md" del /f /q "%DESTINO%\INSTRUCCIONES.md"
+del /f /q "%DESTINO%\%NOMBRE%.exe"
+if exist "%DESTINO%\%NOMBRE%.exe" goto noSePudo
+
+REM  Los accesos directos y el registro son comunes: si hay otra copia
+REM  instalada en otra carpeta, son suyos y no se tocan.
+set "CLAVE=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\%NOMBRE%"
+set "REGISTRADA="
+for /f "tokens=1,2,*" %%a in ('reg query "%CLAVE%" /v InstallLocation 2^>nul') do if /i "%%a"=="InstallLocation" set "REGISTRADA=%%c"
+if not defined REGISTRADA goto quitarRegistro
+if /i "!REGISTRADA!"=="%DESTINO%" goto quitarRegistro
+echo Hay otra copia instalada en !REGISTRADA!
+echo Se conservan sus accesos directos y su registro.
+goto carpeta
+
+:quitarRegistro
 echo Quitando accesos directos...
 powershell -NoProfile -Command ^
   "$d=[Environment]::GetFolderPath('Desktop');" ^
   "Remove-Item (Join-Path $d '%NOMBRE%.lnk') -ErrorAction SilentlyContinue;" ^
   "$m=Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs';" ^
   "Remove-Item (Join-Path $m '%NOMBRE%.lnk') -ErrorAction SilentlyContinue"
-
 echo Quitando el registro de aplicaciones...
-reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\%NOMBRE%" /f >nul 2>&1
+reg delete "%CLAVE%" /f >nul 2>&1
 
-echo Borrando la carpeta del programa...
-REM ======================================================================
-REM  Este archivo vive dentro de la carpeta que hay que borrar, asi que la
-REM  orden se lanza en una ventana aparte que espera a que esto termine.
-REM
-REM  El "cd /d" del principio es imprescindible: un proceso no puede
-REM  borrar el directorio en el que esta situado, y la ventana hija hereda
-REM  el directorio actual de esta. Sin el, rmdir vaciaba el contenido pero
-REM  dejaba la carpeta y el propio desinstalar.bat ahi plantados.
-REM
-REM  La espera del hijo (6 s) tiene que ser mayor que lo que le queda de
-REM  vida a esta ventana (2 s), por el mismo motivo.
-REM ======================================================================
-start "" /min cmd /c "cd /d ""%SystemRoot%"" & timeout /t 6 >nul & rmdir /s /q ""%DESTINO%"""
+:carpeta
+set "QUEDA="
+for /f "delims=" %%f in ('dir /b /a "%DESTINO%" 2^>nul') do if /i not "%%f"=="desinstalar.bat" set "QUEDA=1"
 
 echo.
 echo ============================================
 echo   %NOMBRE% desinstalado
 echo ============================================
 echo.
-echo   La carpeta se borra en unos segundos, cuando esta ventana se cierre.
-echo   Si pasado medio minuto sigue ahi, borrala a mano: significa que algun
-echo   archivo estaba abierto.
+if defined QUEDA (
+    echo   La carpeta se conserva porque contiene archivos que no son de
+    echo   %NOMBRE%. No se ha tocado ninguno.
+) else (
+    echo   La carpeta se borra al cerrarse esta ventana, en unos segundos.
+)
 echo.
 echo   Los archivos que moviste con el programa siguen donde los dejaste.
 echo   El registro de actividad se conserva en:
 echo     %LOCALAPPDATA%\Discan\actividad.jsonl
 echo.
-timeout /t 2 >nul
+timeout /t 6 >nul
+
+REM ======================================================================
+REM  Falta este mismo archivo. "(goto)" sin etiqueta da por terminado el
+REM  script, pero cmd ejecuta igualmente lo que queda de la linea, que ya
+REM  tiene leida: por eso va todo en una sola y tiene que ser la ultima.
+REM  El rmdir va sin /s a proposito: solo quita la carpeta si esta vacia.
+REM ======================================================================
+(goto) 2>nul & del /f /q "%DESTINO%\desinstalar.bat" & rmdir "%DESTINO%" 2>nul
 exit /b
+
+:noSePudo
+echo.
+echo   ERROR: no se pudieron borrar todos los archivos de %NOMBRE%.
+echo   Seguramente alguno esta en uso. Reinicia el ordenador y vuelve a
+echo   ejecutar este desinstalador.
+echo.
+pause
+exit /b 1
 
 :noEsInstalacion
 echo.

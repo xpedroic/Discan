@@ -58,27 +58,66 @@ echo Carpeta de instalacion propuesta: !DESTINO!
 set "RESP="
 set /p "RESP=Pulsa Enter para aceptar, o escribe otra ruta: "
 if not "!RESP!"=="" set "DESTINO=!RESP!"
+echo.
+
+REM ---- El programa va siempre en una carpeta propia --------------------
+REM  Si alguien escribe D:\Juegos hay que instalar en D:\Juegos\Discan,
+REM  nunca mezclado con sus juegos.
+set "DESTINO=!DESTINO:"=!"
+for %%i in ("%DESTINO%\.") do set "DESTINO=%%~fi"
 if "!DESTINO:~-1!"=="\" set "DESTINO=!DESTINO:~0,-1!"
+for %%i in ("%DESTINO%") do set "HOJA=%%~nxi"
+if /i not "!HOJA!"=="%NOMBRE%" set "DESTINO=!DESTINO!\%NOMBRE%"
+echo Se instalara en: !DESTINO!
 echo.
 
 REM ---- Nunca instalar encima de la carpeta del proyecto ----------------
-if /i "!DESTINO!"=="%~dp0" goto mismaCarpeta
+if /i "!DESTINO!"=="%ORIGEN%" goto mismaCarpeta
 if exist "!DESTINO!\construir.bat" goto mismaCarpeta
+if exist "!DESTINO!\instalar.bat" goto mismaCarpeta
+
+REM ---- Ni encima de una carpeta con cosas que no son de Discan ---------
+if exist "!DESTINO!\%NOMBRE%.exe" goto destinoValido
+set "OCUPADA="
+for /f "delims=" %%f in ('dir /b /a "%DESTINO%" 2^>nul') do set "OCUPADA=1"
+if defined OCUPADA goto carpetaAjena
+:destinoValido
 
 REM ---- Copiar ---------------------------------------------------------
-REM  /MIR y no /E: con /E los archivos de una version anterior se quedaban
-REM  mezclados con los nuevos. PyInstaller reparte decenas de .pyd y .dll
-REM  en esa carpeta, y una mezcla de dos versiones da cuelgues al arrancar
-REM  imposibles de diagnosticar. /MIR deja el destino identico al origen.
-REM  desinstalar.bat e INSTRUCCIONES.md se copian despues, a proposito.
+REM  /MIR deja el destino identico al origen: PyInstaller reparte decenas
+REM  de .pyd y .dll en _internal, y una mezcla de dos versiones da cuelgues
+REM  al arrancar imposibles de diagnosticar. Pero /MIR borra todo lo demas,
+REM  asi que solo se usa en _internal, nunca en la carpeta principal, donde
+REM  el usuario puede haber guardado algo.
 echo Copiando archivos a "!DESTINO!" ...
-robocopy "%ORIGEN%" "!DESTINO!" /MIR /NFL /NDL /NJH /NJS /NP >nul
-if errorlevel 8 (
-    echo ERROR al copiar. Comprueba que la ruta es valida y hay espacio.
-    goto fin
-)
+robocopy "%ORIGEN%" "!DESTINO!" /E /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto errorCopia
+robocopy "%ORIGEN%\_internal" "!DESTINO!\_internal" /MIR /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto errorCopia
 if exist "%~dp0desinstalar.bat" copy /y "%~dp0desinstalar.bat" "!DESTINO!\" >nul
 if exist "%~dp0INSTRUCCIONES.md" copy /y "%~dp0INSTRUCCIONES.md" "!DESTINO!\" >nul
+
+REM ---- Instalacion anterior en otra carpeta ----------------------------
+REM  El desinstalador de la 1.3.0 borraba la carpeta entera, con lo que el
+REM  usuario hubiese guardado dentro. Se sustituye por el nuevo, que solo
+REM  quita los archivos de Discan.
+set "CLAVE=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\%NOMBRE%"
+set "ANTERIOR="
+for /f "tokens=1,2,*" %%a in ('reg query "%CLAVE%" /v InstallLocation 2^>nul') do if /i "%%a"=="InstallLocation" set "ANTERIOR=%%c"
+if not defined ANTERIOR goto sinAnterior
+if /i "!ANTERIOR!"=="!DESTINO!" goto sinAnterior
+if not exist "!ANTERIOR!\%NOMBRE%.exe" goto sinAnterior
+echo.
+echo AVISO: hay otra copia de %NOMBRE% en "!ANTERIOR!"
+copy /y "%~dp0desinstalar.bat" "!ANTERIOR!\" >nul
+if errorlevel 1 (
+    echo NO uses su desinstalar.bat: el antiguo borra la carpeta entera.
+) else (
+    echo Para quitarla, ejecuta el desinstalar.bat de esa carpeta. Se acaba de
+    echo actualizar y solo borra los archivos de %NOMBRE%.
+)
+echo.
+:sinAnterior
 
 REM ---- Accesos directos (escritorio y menu inicio) --------------------
 echo Creando accesos directos...
@@ -102,7 +141,6 @@ for /f "delims=" %%t in ('powershell -NoProfile -Command ^
   "[int]((Get-ChildItem -LiteralPath '!DESTINO!' -Recurse -File ^| Measure-Object Length -Sum).Sum / 1KB)" 2^>nul') do set "TAMKB=%%t"
 for /f "delims=" %%f in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd"') do set "HOY=%%f"
 
-set "CLAVE=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\%NOMBRE%"
 reg add "%CLAVE%" /v DisplayName          /t REG_SZ /d "%NOMBRE%" /f >nul
 reg add "%CLAVE%" /v DisplayVersion       /t REG_SZ /d "!VERSION!" /f >nul
 reg add "%CLAVE%" /v Publisher            /t REG_SZ /d "Discan" /f >nul
@@ -127,8 +165,20 @@ echo.
 goto fin
 
 :mismaCarpeta
-echo ERROR: el destino es la carpeta del proyecto.
-echo Elige otra ruta: instalar encima del codigo fuente lo borraria.
+echo ERROR: el destino es la carpeta del proyecto o la descomprimida.
+echo Elige otra ruta: instalar encima borraria los archivos originales.
+goto fin
+
+:carpetaAjena
+echo ERROR: "!DESTINO!"
+echo ya existe y contiene archivos que no son de una instalacion de %NOMBRE%.
+echo Para no mezclarlos con el programa, no se ha tocado nada.
+echo Elige otra ruta, o vacia tu esa carpeta si no te hace falta.
+
+goto fin
+
+:errorCopia
+echo ERROR al copiar. Comprueba que la ruta es valida y hay espacio.
 
 :fin
 echo.

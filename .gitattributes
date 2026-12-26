@@ -1,0 +1,2 @@
+# cmd.exe puede no encontrar las etiquetas de un .bat sin saltos CRLF.
+*.bat text eol=crlf

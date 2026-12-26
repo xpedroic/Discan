@@ -42,14 +42,17 @@ buscador, y cada grupo tiene su "Seleccionar todo".
 ## Lo que nunca hace
 
 - **Borrar directamente.** Todo va a la papelera. Si en algún caso
-  Windows no lo permite (unidades de red, discos FAT/exFAT, archivos más
-  grandes que la papelera), avisa antes de continuar.
+  Windows no lo permite (unidades de red, memorias USB, discos FAT/exFAT,
+  elementos más grandes que la papelera), avisa antes de continuar.
 - **Tocar lo del sistema.** Windows, Archivos de programa, archivos en uso
   como `hiberfil.sys`, y los discos de máquinas virtuales, WSL y Docker
   aparecen en las listas pero bloqueados.
 - **Dar por basura algo tuyo.** Solo cuenta como basura lo que está dentro
-  de carpetas conocidas de temporales y caché. Una carpeta tuya llamada
-  `temp` no cuenta.
+  de carpetas conocidas de temporales y caché, más las descargas cortadas y
+  los instaladores viejos de Descargas. Una carpeta tuya llamada `temp` no
+  cuenta.
+- **Borrar todas las copias de un duplicado.** Aunque las marques todas,
+  deja una y te dice cuál (salvo que todas sean basura reconocida).
 - **Desinstalar programas.** Te dice cuáles sobran; los quitas tú desde
   Configuración.
 - **Conectarse a internet.**
