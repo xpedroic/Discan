@@ -29,7 +29,7 @@ leer buena parte de `C:\` y el análisis sale incompleto.
 | Sección | Para qué |
 |---|---|
 | Resumen | Cuánto puedes recuperar, dónde está el peso y cuánto ocupa la papelera, con botón para vaciarla |
-| Archivos grandes / Sin abrir hace tiempo | Candidatos para mover a otra unidad |
+| Archivos grandes / Sin abrir hace tiempo | Para mover a otra unidad: eliges cuál y ves cuánto queda libre |
 | Duplicados | Archivos idénticos byte a byte |
 | Basura reconocida | Temporales, cachés, volcados, descargas a medias e instaladores viejos |
 | Programas instalados / Versiones repetidas | Qué ocupa cada programa y cuáles tienes instalados varias veces |
@@ -41,7 +41,9 @@ buscador, y cada grupo tiene su "Seleccionar todo".
 
 ## Lo que nunca hace
 
-- **Borrar directamente.** Todo va a la papelera. Si en algún caso
+- **Borrar tus archivos directamente.** Van a la papelera. Solo los
+  temporales, cachés y registros se pueden borrar sin pasar por ella, con un
+  botón aparte que lo avisa. Si en algún caso
   Windows no lo permite (unidades de red, memorias USB, discos FAT/exFAT,
   elementos más grandes que la papelera), avisa antes de continuar.
 - **Tocar lo del sistema.** Windows, Archivos de programa, archivos en uso

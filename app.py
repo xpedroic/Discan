@@ -11,6 +11,7 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,7 +28,7 @@ I = ft.Icons
 # espacio recuperable, que es lo unico que el usuario viene a buscar.
 # --------------------------------------------------------------------------
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 FONDO = "#0F1116"
 PANEL = "#171A22"
@@ -40,6 +41,10 @@ OK = "#6FBF8B"
 LINEA = "#1E222C"
 
 FUENTE = "Segoe UI" if os.name == "nt" else None
+
+# Con un color fijo, la casilla sin marcar sale tan rellena como la marcada.
+RELLENO = {ft.ControlState.SELECTED: ACENTO,
+           ft.ControlState.DEFAULT: ft.Colors.TRANSPARENT}
 
 # Cuantas filas se dibujan de golpe. Lo demas se carga al pulsar "mostrar
 # mas". Construir 5.000 controles de Flet tarda segundos y deja la ventana
@@ -90,6 +95,7 @@ class Item:
     fijo: bool = False        # duplicado que se conserva: nunca se marca
     nube: bool = False
     es_carpeta: bool = False
+    a_mano: bool = False      # se puede marcar, pero no con "Seleccionar todo"
 
     @property
     def nombre(self) -> str:
@@ -111,6 +117,7 @@ class Bloque:
     items: list[Item] = field(default_factory=list)
     color: str = ACENTO
     seleccionable: bool = True
+    elegibles: dict[str, int] | None = None    # se calcula al pintarlo
 
     @property
     def total(self) -> int:
@@ -191,7 +198,7 @@ class Fila(ft.Container):
 
         self.casilla = ft.Checkbox(
             value=False if self.bloqueada else marcada, disabled=self.bloqueada,
-            fill_color=ACENTO, check_color=FONDO,
+            fill_color=RELLENO, check_color=FONDO,
             on_change=lambda e: al_marcar(self, e.control.value),
         )
 
@@ -288,6 +295,11 @@ class Discan:
     ]
 
     # Secciones que listan archivos y por tanto llevan cabecera ordenable.
+    # Lo grande y lo olvidado es tuyo: se ofrece moverlo, nunca borrarlo. Y
+    # la basura no tiene sentido llevarsela a otra unidad.
+    SOLO_MOVER = {"grandes", "olvidados"}
+    SOLO_BORRAR = {"basura"}
+
     CON_TABLA = {"grandes", "olvidados", "duplicados", "basura", "restos"}
 
     COLUMNAS = [("nombre", "Nombre"), ("carpeta", "Carpeta"),
@@ -307,10 +319,16 @@ class Discan:
         self.diario.recortar()
 
         self.datos = Datos()
-        self.seleccion: dict[str, int] = {}   # ruta -> tamano
+        self.carpetas_prog: dict[str, str] = {}
+        # Una seleccion {ruta: tamano} por seccion. Con una sola para todas,
+        # lo marcado en Archivos grandes para mover se iba a la papelera al
+        # limpiar la basura.
+        self.selecciones: dict[str, dict[str, int]] = {}
         self.procesados: set[str] = set()     # ya movidos o borrados
         self.movimientos: list[tuple[str, str]] = []   # (origen, destino)
-        self.registro: list[tuple[str, bool, str]] = []
+        # Solo lo ultimo: el historial completo esta en el diario.
+        self.registro: deque[tuple[str, bool, str]] = deque(maxlen=2000)
+        self.cuenta = {True: 0, False: 0}
         self.ocupado = False
         self.escaneando = False
         self.cancelar_peticion = False
@@ -322,6 +340,7 @@ class Discan:
         self.cache_bloques: dict[str, list[Bloque]] = {}
         self.titulos_cache: dict[str, tuple[str, str]] = {}
         self.filas: dict[str, Fila] = {}
+        self._vista: tuple | None = None      # (criterios, bloques ordenados)
         self.seccion = "resumen"
         self.limite = PAGINA
         self.orden = ("tam", True)            # campo, de mayor a menor
@@ -329,6 +348,10 @@ class Discan:
         self._temporizador: threading.Timer | None = None
 
         self.construir()
+
+    @property
+    def seleccion(self) -> dict[str, int]:
+        return self.selecciones.setdefault(self.seccion, {})
 
     # ---------------------------------------------------------------- UI
 
@@ -351,12 +374,12 @@ class Discan:
         for ruta in motor.unidades_disponibles():
             self.raices.controls.append(
                 ft.Checkbox(label=ruta, value=ruta.upper().startswith("C"),
-                            fill_color=ACENTO, check_color=FONDO,
+                            fill_color=RELLENO, check_color=FONDO,
                             label_style=ft.TextStyle(size=13, color=TEXTO))
             )
         self.solo_personal = ft.Checkbox(
             label="Solo mi carpeta", value=False,
-            fill_color=ACENTO, check_color=FONDO,
+            fill_color=RELLENO, check_color=FONDO,
             label_style=ft.TextStyle(size=12, color=TEXTO),
         )
         self.nota_personal = ft.Container(
@@ -393,13 +416,18 @@ class Discan:
             content_padding=10, border_color=BORDE, focused_border_color=ACENTO,
             color=TEXTO, expand=True, hint_text="Destino en otra unidad",
         )
+        self.selector = ft.Dropdown(
+            width=210, dense=True, text_size=12, border_color=BORDE,
+            color=TEXTO, hint_text="Unidad de destino",
+            on_select=self.al_elegir_unidad)
+        self.refrescar_unidades()
         self.resumen_sel = ft.Text("Nada seleccionado", size=12, color=TENUE)
         self.boton_quitar = ft.TextButton(
             content="Quitar seleccion", on_click=self.limpiar_seleccion,
             style=ft.ButtonStyle(color=TENUE))
         self.boton_mover = ft.Button(
             content="Mover", icon=I.DRIVE_FILE_MOVE_OUTLINE, on_click=self.mover,
-            style=ft.ButtonStyle(bgcolor=PANEL, color=TEXTO,
+            style=ft.ButtonStyle(bgcolor=ACENTO, color=FONDO,
                                  shape=ft.RoundedRectangleBorder(radius=8)))
         self.boton_papelera = ft.Button(
             content="Enviar a la papelera", icon=I.DELETE_OUTLINE,
@@ -428,15 +456,24 @@ class Discan:
             visible=False,
         )
 
+        self.boton_definitivo = ft.Button(
+            content="Borrar definitivamente", icon=I.DELETE_FOREVER,
+            on_click=self.borrar_definitivo,
+            style=ft.ButtonStyle(bgcolor=ACENTO, color=FONDO,
+                                 shape=ft.RoundedRectangleBorder(radius=8)))
+        self.caja_destino = ft.Row(
+            [self.selector, ft.Container(width=200, content=self.destino)],
+            spacing=8)
         self.acciones = ft.Container(
             content=ft.Row(
                 [
                     self.resumen_sel,
                     ft.Container(expand=True),
                     self.boton_quitar,
-                    ft.Container(width=220, content=self.destino),
+                    self.caja_destino,
                     self.boton_mover,
                     self.boton_papelera,
+                    self.boton_definitivo,
                 ],
                 spacing=10,
             ),
@@ -498,10 +535,27 @@ class Discan:
         self.mostrar_bienvenida()
         self.page.update()
 
+    def refrescar_unidades(self) -> None:
+        self.selector.options = [
+            ft.DropdownOption(key=u, text=f"{u}  {humano(libre)} libres")
+            for u, libre in self.unidades_destino()]
+        if self.selector.options and not self.selector.value:
+            self.selector.value = self.selector.options[0].key
+
+    def unidades_destino(self) -> list[tuple[str, int]]:
+        """Unidades donde tiene sentido mover, de mas a menos hueco."""
+        otras = [(u, motor.uso_disco(u)[2]) for u in motor.unidades_disponibles()
+                 if not u.upper().startswith("C")]
+        return sorted([o for o in otras if o[1]], key=lambda o: -o[1])
+
+    def al_elegir_unidad(self, e=None) -> None:
+        if self.selector.value:
+            self.destino.value = os.path.join(self.selector.value, "Archivado")
+            seguro_update(self.destino)
+
     def destino_sugerido(self) -> str:
-        for u in motor.unidades_disponibles():
-            if not u.upper().startswith("C"):
-                return os.path.join(u, "Archivado")
+        for u, _libre in self.unidades_destino():
+            return os.path.join(u, "Archivado")
         # Con una sola unidad no hay sugerencia buena: mover dentro del
         # mismo disco no libera nada.
         return ""
@@ -543,6 +597,7 @@ class Discan:
         self.buscador.value = ""
         self.pintar_nav()
         self.pintar_seccion()
+        self.refrescar_acciones()
 
     # ---------------------------------------------------------------- Escaneo
 
@@ -560,7 +615,7 @@ class Discan:
         self.escaneando = True
         self.boton_analizar.disabled = True
         self.progreso.visible = True
-        self.limpiar_seleccion()
+        self.selecciones.clear()
         # Durante el analisis los botones de accion se esconden: antes se
         # podia borrar sobre una lista que el hilo estaba reemplazando.
         self.acciones.visible = False
@@ -661,7 +716,13 @@ class Discan:
 
     def _fin_analisis(self, datos: Datos, cancelado: bool = False) -> None:
         self.datos = datos
+        self.carpetas_prog = motor.carpetas_de_programas(datos.programas)
         self._invalidar_cache()
+        # La basura pueden ser cientos de miles de filas. Se preparan aqui, en
+        # el hilo del analisis, y no al pulsar en el menu: Flet atiende los
+        # clics en el mismo hilo que dibuja la ventana.
+        self.seccion = "basura"
+        self._bloques_cacheados()
         r = datos.resultado
         if r:
             extra = ""
@@ -690,17 +751,17 @@ class Discan:
         d = self.datos
         if s == "grandes":
             self._titulos("Archivos grandes",
-                          "Los 200 mayores. Revisa antes de mover: puede haber "
-                          "cosas vivas.")
-            return [Bloque("Los 200 archivos mas grandes",
-                           items=[item_de_archivo(a) for a in d.mayores])]
+                          "Los 200 mayores. Marca los que quieras y muevelos a "
+                          "otra unidad con mas sitio.")
+            return [Bloque("Los 200 archivos mas grandes", self.NOTA_MOVER,
+                           [self._item_para_mover(a) for a in d.mayores])]
 
         if s == "olvidados":
             self._titulos("Sin abrir hace tiempo",
                           "Mas de 20 MB y un ano sin actividad. Candidatos ideales "
                           "para mover, no para borrar.")
-            return [Bloque("Grandes y sin actividad en un ano",
-                           items=[item_de_archivo(a) for a in d.olvidados])]
+            return [Bloque("Grandes y sin actividad en un ano", self.NOTA_MOVER,
+                           [self._item_para_mover(a) for a in d.olvidados])]
 
         if s == "duplicados":
             total = motor.espacio_recuperable(d.grupos_dup)
@@ -729,7 +790,10 @@ class Discan:
                                      key=lambda x: sum(a.tam for a in x[1]),
                                      reverse=True):
                 fuera.append(Bloque(cat, motor.DESCRIPCION_BASURA.get(cat, ""),
-                                    [item_de_archivo(a) for a in lista]))
+                                    # Ya se sabe que son basura: volver a
+                                    # evaluarlos uno a uno eran segundos.
+                                    [Item(a.ruta, a.tam, a.dias_sin_tocar,
+                                          motor.SEGURO) for a in lista]))
             return fuera
 
         if s == "restos":
@@ -749,6 +813,19 @@ class Discan:
                            "moverlas que borrarlas.", items)]
         return []
 
+    NOTA_MOVER = ("\"Seleccionar todo\" deja fuera la basura y lo que pertenece "
+                  "a programas y juegos, porque moverlo los estropearia.")
+
+    def _item_para_mover(self, a: motor.Archivo) -> Item:
+        it = item_de_archivo(a)
+        if not it.intocable:
+            motivo = ("es basura: no la muevas, limpiala"
+                      if it.nivel == motor.SEGURO
+                      else motor.no_mover(a.ruta, self.carpetas_prog))
+            if motivo:
+                it.motivo, it.a_mano = motivo, True
+        return it
+
     def _bloques_cacheados(self) -> list[Bloque]:
         s = self.seccion
         if s not in self.cache_bloques:
@@ -761,6 +838,7 @@ class Discan:
 
     def _invalidar_cache(self) -> None:
         """Tras mover o borrar, lo que se ve ya no corresponde al disco."""
+        self._vista = None
         self.cache_bloques.clear()
         self.titulos_cache.clear()
 
@@ -778,8 +856,9 @@ class Discan:
                               "Un disco de sistema completo suele tardar entre uno "
                               "y cinco minutos.", 13),
                         ft.Container(height=10),
-                        tenue("Nada se borra sin que tu lo marques, y lo que se "
-                              "borra va a la papelera del sistema.", 12),
+                        tenue("Nada se borra sin que tu lo confirmes. Tus archivos "
+                              "van siempre a la papelera; solo los temporales y "
+                              "las caches se pueden borrar directamente.", 12),
                     ],
                     spacing=6),
                 padding=24)
@@ -865,8 +944,8 @@ class Discan:
             self.orden = (campo, campo in ("tam", "dias"))
         self.limite = PAGINA
         self._pintar_cabecera_tabla()
-        self._render_tabla()
         seguro_update(self.cabecera_tabla)
+        self.page.run_thread(self._render_tabla_y_actualizar)
 
     # --------------------------------------------------------- Filtro de texto
 
@@ -895,6 +974,14 @@ class Discan:
     # ------------------------------------------------------- Render de la lista
 
     def _bloques_visibles(self) -> list[Bloque]:
+        """Filtrados y ordenados. Se guarda el resultado: marcar una casilla o
+        pedir mas filas no obliga a ordenar otra vez cientos de miles."""
+        criterios = (self.seccion, self.filtro, self.orden, id(self.bloques))
+        if self._vista is None or self._vista[0] != criterios:
+            self._vista = (criterios, self._ordenar_bloques())
+        return self._vista[1]
+
+    def _ordenar_bloques(self) -> list[Bloque]:
         clave = self.CLAVES[self.orden[0]]
         rev = self.orden[1]
         fuera = []
@@ -929,10 +1016,9 @@ class Discan:
 
         for b in self._bloques_visibles():
             controles.append(self.cabecera_grupo(b))
-            for it in b.items:
-                if dibujadas >= self.limite:
-                    ocultas += 1
-                    continue
+            quedan = max(0, self.limite - dibujadas)
+            ocultas += max(0, len(b.items) - quedan)
+            for it in b.items[:quedan]:
                 f = Fila(it, self.marcar,
                          marcada=it.ruta in self.seleccion,
                          procesada=it.ruta in self.procesados)
@@ -979,8 +1065,12 @@ class Discan:
 
     def cabecera_grupo(self, b: Bloque) -> ft.Container:
         """Titulo de un grupo con su total y un boton para marcarlo entero."""
-        elegibles = self._seleccionables(b.items)
-        todos = bool(elegibles) and all(r in self.seleccion for r, _ in elegibles)
+        if b.elegibles is None:
+            b.elegibles = self._seleccionables(b.items)
+        elegibles = b.elegibles
+        marcados = self.seleccion
+        todos = (bool(elegibles) and len(marcados) >= len(elegibles)
+                 and all(r in marcados for r in elegibles))
         fila = [
             ft.Column([
                 ft.Text(f"{b.titulo}  ({len(b.items)})", size=12,
@@ -999,10 +1089,11 @@ class Discan:
                            vertical_alignment=ft.CrossAxisAlignment.CENTER),
             padding=ft.Padding.only(left=10, right=10, top=14, bottom=4))
 
-    def _seleccionables(self, items: list[Item]) -> list[tuple[str, int]]:
-        """(ruta, tamano) de lo que se puede marcar: fuera intocables y hechos."""
-        return [(i.ruta, i.tam) for i in items
-                if not i.intocable and not i.fijo and i.ruta not in self.procesados]
+    def _seleccionables(self, items: list[Item]) -> dict[str, int]:
+        """{ruta: tamano} de lo que marca "Seleccionar todo"."""
+        return {i.ruta: i.tam for i in items
+                if not i.intocable and not i.fijo and not i.a_mano
+                and i.ruta not in self.procesados}
 
     # -------------------------------------------------------------- Resumen
 
@@ -1012,6 +1103,22 @@ class Discan:
                                               self.datos.grupos_dup)
         self._titulos("Resumen", f"{len(r.archivos):,} archivos analizados")
 
+        limpiable = sum(self._limpiable().values())
+        botones = ft.Row([
+            ft.Button(content=f"Limpiar basura ({humano(limpiable)})",
+                      icon=I.CLEANING_SERVICES, disabled=not limpiable,
+                      on_click=self.limpiar_todo,
+                      style=ft.ButtonStyle(
+                          bgcolor=ACENTO, color=FONDO,
+                          shape=ft.RoundedRectangleBorder(radius=8))),
+            ft.Button(content="Elegir archivos grandes para mover",
+                      icon=I.DRIVE_FILE_MOVE_OUTLINE,
+                      on_click=lambda e: self.ir_a("grandes"),
+                      style=ft.ButtonStyle(
+                          bgcolor=PANEL, color=TEXTO,
+                          shape=ft.RoundedRectangleBorder(radius=8))),
+        ], spacing=10, wrap=True)
+
         cifra = tarjeta(
             ft.Column(
                 [
@@ -1020,6 +1127,8 @@ class Discan:
                             weight=ft.FontWeight.W_700, color=ACENTO),
                     tenue("Suma de basura reconocida y copias duplicadas. "
                           "Los archivos grandes y olvidados van aparte.", 12),
+                    ft.Container(height=6),
+                    botones,
                 ],
                 spacing=4),
             padding=22,
@@ -1253,8 +1362,7 @@ class Discan:
     LOG_VISIBLE = 120   # filas dibujadas; el resto se cuenta, no se pinta
 
     def _actividad(self) -> None:
-        hechos = sum(1 for _, ok, _ in self.registro if ok)
-        fallos = len(self.registro) - hechos
+        hechos, fallos = self.cuenta[True], self.cuenta[False]
         self._titulos("Actividad",
                       f"{hechos:,} correctas y {fallos:,} con problemas. "
                       f"Queda guardado en {self.diario.ruta}.")
@@ -1284,8 +1392,8 @@ class Discan:
 
         # Dibujar 130.000 filas no lo aguanta ninguna interfaz, y ademas
         # nadie las lee. Se ensenan las ultimas y se cuentan las demas.
-        visibles = self.registro[-self.LOG_VISIBLE:]
-        ocultas = len(self.registro) - len(visibles)
+        visibles = list(self.registro)[-self.LOG_VISIBLE:]
+        ocultas = hechos + fallos - len(visibles)
         if ocultas > 0:
             controles.append(ft.Container(
                 content=tenue(f"{ocultas:,} operaciones anteriores no se "
@@ -1312,6 +1420,7 @@ class Discan:
 
     def anotar(self, ok: bool, texto: str) -> None:
         self.registro.append((time.strftime("%H:%M:%S"), ok, texto))
+        self.cuenta[ok] += 1
 
     # -------------------------------------------------------------- Seleccion
 
@@ -1328,11 +1437,12 @@ class Discan:
     def marcar_grupo(self, elementos, valor: bool) -> None:
         if self.ocupado:
             return
-        for ruta, tam in elementos:
-            if valor:
-                self.seleccion[ruta] = tam
-            else:
-                self.seleccion.pop(ruta, None)
+        marcados = self.seleccion
+        if valor:
+            marcados.update(elementos)
+        else:
+            for ruta in elementos:
+                marcados.pop(ruta, None)
         # Un solo envio con la lista entera: las casillas se reconstruyen
         # a partir de self.seleccion, no hay que tocarlas una a una.
         self._render_tabla()
@@ -1344,16 +1454,19 @@ class Discan:
         visible = n > 0 and not self.ocupado and not self.escaneando
         if n:
             self.resumen_sel.value = (
-                f"{n} elementos seleccionados - {humano(sum(self.seleccion.values()))}")
+                f"{n:,} elementos seleccionados - {humano(sum(self.seleccion.values()))}")
             seguro_update(self.resumen_sel)
-        if self.acciones.visible != visible:
-            self.acciones.visible = visible
+        self.acciones.visible = visible
+        borrar = self.seccion not in self.SOLO_MOVER
+        mover = self.seccion not in self.SOLO_BORRAR
+        self.boton_papelera.visible = borrar
+        self.boton_definitivo.visible = self.seccion == "basura"
+        self.boton_mover.visible = self.caja_destino.visible = mover
         seguro_update(self.acciones)
 
     def limpiar_seleccion(self, e=None) -> None:
         self.seleccion.clear()
-        for f in self.filas.values():
-            f.casilla.value = False
+        self._render_tabla()
         seguro_update(self.lista)
         self.refrescar_acciones()
 
@@ -1392,66 +1505,168 @@ class Discan:
         )
         self.page.show_dialog(dlg)
 
+    def _preparar(self, texto: str, calculo) -> None:
+        """Lanza en otro hilo lo que hay que calcular antes de preguntar. Con
+        cientos de miles de archivos son segundos, y hacerlo en el propio
+        clic dejaba la ventana congelada. `calculo` devuelve la funcion que
+        abre el dialogo, o None."""
+        if self.ocupado or self.escaneando:
+            return
+        self._bloquear(True)
+        self.texto_op.value = texto
+        self.detalle_op.value = ""
+        self.barra_op.value = None
+        self.boton_cancelar.visible = False
+        self.page.update()
+
+        def tarea():
+            seguir = None
+            try:
+                seguir = calculo()
+            except Exception as exc:
+                self.aviso(f"Error inesperado: {exc}", PELIGRO)
+            self.boton_cancelar.visible = True
+            self._bloquear(False)
+            self.page.update()
+            if seguir:
+                seguir()
+
+        self.page.run_thread(tarea)
+
+    # A partir de aqui la papelera de Windows se eterniza.
+    MUCHOS = 20_000
+
     def papelera(self, e=None) -> None:
-        if self.ocupado:
-            return
-        # La seleccion es comun a todas las secciones: hay que comprobar que
-        # no se lleva por delante todas las copias de un duplicado.
-        salvadas = motor.ultimas_copias(self.seleccion, self.datos.grupos_dup)
-        rutas = [r for r in self.seleccion if r not in salvadas]
-        if not rutas:
-            self.aviso("Lo marcado es la ultima copia que queda de un "
-                       "duplicado. Si de verdad quieres borrarla, vuelve a "
-                       "analizar antes.", PELIGRO)
-            return
-        # Si el volumen no tiene papelera, "va a la papelera" seria mentira.
-        avisos = motor.avisos_papelera(rutas, self.seleccion)
-        if salvadas:
-            nombres = [os.path.basename(r.rstrip("\\/"))
-                       for r in sorted(salvadas)]
-            lista = ", ".join(nombres[:3]) + (
-                f" y {len(nombres) - 3} mas" if len(nombres) > 3 else "")
-            avisos.insert(0, f"Se quedan sin borrar, para no perder todas las "
-                             f"copias de un duplicado: {lista}.")
+        marcados = self.seleccion
 
-        def ejecutar():
-            # Fuera de la seleccion: si siguieran marcadas, un segundo clic
-            # borraria la unica copia que queda.
-            for r in salvadas:
-                self.seleccion.pop(r, None)
-            self._ejecutar("Enviando a la papelera", motor.a_papelera, rutas)
+        def calculo():
+            # Hay que comprobar que no se lleva por delante todas las copias
+            # de un duplicado.
+            salvadas = motor.ultimas_copias(marcados, self.datos.grupos_dup)
+            rutas = [r for r in marcados if r not in salvadas]
+            if not rutas:
+                return lambda: self.aviso(
+                    "Lo marcado es la ultima copia que queda de un duplicado. "
+                    "Si de verdad quieres borrarla, vuelve a analizar antes.",
+                    PELIGRO)
+            # Si el volumen no tiene papelera, "a la papelera" seria mentira.
+            avisos = motor.avisos_papelera(rutas, marcados)
+            if len(rutas) > self.MUCHOS:
+                avisos.insert(0, "Son muchos archivos: la papelera de Windows "
+                                 "puede tardar horas. Para temporales y caches "
+                                 "usa Borrar definitivamente, en Basura "
+                                 "reconocida.")
+            if salvadas:
+                nombres = [os.path.basename(r.rstrip("\\/"))
+                           for r in sorted(salvadas)]
+                lista = ", ".join(nombres[:3]) + (
+                    f" y {len(nombres) - 3} mas" if len(nombres) > 3 else "")
+                avisos.insert(0, f"Se quedan sin borrar, para no perder todas "
+                                 f"las copias de un duplicado: {lista}.")
 
-        self.confirmar(
-            "Enviar a la papelera",
-            f"Se moveran {len(rutas)} elementos a la papelera del sistema. "
-            "Puedes recuperarlos desde alli mientras no la vacies. El espacio "
-            "no queda libre hasta que la vacies.",
-            ejecutar, extra=avisos)
+            def ejecutar():
+                # Fuera de la seleccion: si siguieran marcadas, un segundo
+                # clic borraria la unica copia que queda.
+                for r in salvadas:
+                    marcados.pop(r, None)
+                self._ejecutar("Enviando a la papelera", motor.a_papelera,
+                               rutas, tamanos=marcados)
+
+            return lambda: self.confirmar(
+                "Enviar a la papelera",
+                f"Se moveran {len(rutas):,} elementos a la papelera del "
+                "sistema. Puedes recuperarlos desde alli mientras no la "
+                "vacies. El espacio no queda libre hasta que la vacies.",
+                ejecutar, extra=avisos)
+
+        self._preparar("Comprobando la seleccion...", calculo)
+
+    def _limpiable(self) -> dict[str, int]:
+        """Basura que se puede borrar sin papelera: lo de Descargas no."""
+        return {a.ruta: a.tam for cat in motor.CATS_DEFINITIVAS
+                for a in self.datos.basura.get(cat, ())}
+
+    def limpiar_todo(self, e=None) -> None:
+        self._confirmar_definitivo(None)
+
+    def borrar_definitivo(self, e=None) -> None:
+        self._confirmar_definitivo(self.seleccion)
+
+    def _confirmar_definitivo(self, marcados: dict[str, int] | None) -> None:
+        def calculo():
+            limpiable = self._limpiable()
+            tamanos = (limpiable if marcados is None else
+                       {r: t for r, t in marcados.items() if r in limpiable})
+            if not tamanos:
+                return lambda: self.aviso(
+                    "Lo marcado esta en Descargas: usa Enviar a la papelera.")
+            avisos = []
+            abiertos = motor.duenos_abiertos(tamanos)
+            if abiertos:
+                avisos.append(f"Cierra antes {', '.join(abiertos)}: borrar su "
+                              f"cache con el programa abierto puede dejar su "
+                              f"perfil a medias.")
+            aparte = len(marcados) - len(tamanos) if marcados else 0
+            if aparte:
+                avisos.append(f"{aparte:,} elementos de Descargas no se "
+                              f"borran asi: enviales a la papelera.")
+            return lambda: self.confirmar(
+                "Borrar definitivamente",
+                f"Se borraran {len(tamanos):,} temporales, caches y registros "
+                f"({humano(sum(tamanos.values()))}). No pasan por la papelera: "
+                "el espacio queda libre al momento, pero no se pueden "
+                "recuperar. Los programas los vuelven a crear cuando los "
+                "necesitan. Lo que este en uso se salta.",
+                lambda: self._ejecutar("Borrando", motor.limpiar_definitivo,
+                                       list(tamanos), tamanos=tamanos),
+                extra=avisos)
+
+        self._preparar("Comprobando la seleccion...", calculo)
 
     def mover(self, e=None) -> None:
-        if self.ocupado:
-            return
-        destino = self.destino.value.strip()
+        destino = (self.destino.value or "").strip()
         if not destino:
-            self.aviso("Escribe una carpeta de destino.")
+            self.aviso("Elige una unidad o escribe una carpeta de destino.")
             return
-        rutas = list(self.seleccion)
-        total = humano(sum(self.seleccion.values()))
-        mismos = sum(motor.mismo_volumen(r, destino) for r in rutas)
-        avisos = []
-        if mismos:
-            avisos.append(f"{mismos} elementos ya estan en la unidad de "
-                          f"destino: moverlos no libera espacio.")
-        self.confirmar(
-            "Mover archivos",
-            f"Se moveran {len(rutas)} elementos ({total}) a {destino}, "
-            "conservando la estructura de carpetas. Entre particiones hay que "
-            "copiar cada archivo entero, asi que puede tardar varios minutos. "
-            "Los programas instalados no deben moverse asi: desinstalalos y "
-            "reinstalalos en la otra particion.",
-            lambda: self._ejecutar("Moviendo archivos", motor.mover,
-                                   rutas, destino),
-            extra=avisos)
+        if not os.path.isabs(destino):
+            self.aviso("Escribe la ruta completa, con su unidad. "
+                       "Por ejemplo D:\\Archivado")
+            return
+        marcados = self.seleccion
+
+        def calculo():
+            rutas = list(marcados)
+            fuera = [r for r in rutas if not motor.mismo_volumen(r, destino)]
+            pesan = sum(marcados[r] for r in fuera)
+            unidad = os.path.splitdrive(os.path.abspath(destino))[0] + os.sep
+            libre = motor.uso_disco(unidad)[2]
+            avisos = []
+            if libre and pesan > libre:
+                return lambda: self.aviso(
+                    f"No cabe: hacen falta {humano(pesan)} y en {unidad} "
+                    f"quedan {humano(libre)}.", PELIGRO)
+            if len(fuera) < len(rutas):
+                avisos.append(f"{len(rutas) - len(fuera):,} elementos ya estan "
+                              f"en la unidad de destino: moverlos no libera "
+                              f"espacio.")
+            delicados = sum(1 for r in rutas
+                            if motor.no_mover(r, self.carpetas_prog))
+            if delicados:
+                avisos.append(f"{delicados:,} pertenecen a programas o juegos, "
+                              f"que pueden dejar de funcionar. Mejor "
+                              f"desinstalalos y reinstalalos en la otra unidad.")
+            return lambda: self.confirmar(
+                "Mover archivos",
+                f"Se moveran {len(rutas):,} elementos a {destino}, conservando "
+                f"la estructura de carpetas. Se liberan {humano(pesan)} y en "
+                f"{unidad} quedaran {humano(max(0, libre - pesan))} libres. Hay "
+                "que copiar cada archivo entero, asi que puede tardar varios "
+                "minutos. Se puede deshacer desde Actividad.",
+                lambda: self._ejecutar("Moviendo archivos", motor.mover,
+                                       rutas, destino, tamanos=marcados),
+                extra=avisos)
+
+        self._preparar("Comprobando el destino...", calculo)
 
     def confirmar_deshacer(self, e=None) -> None:
         pares = list(self.movimientos)
@@ -1482,17 +1697,21 @@ class Discan:
         self.ocupado = si
         for control in (self.boton_mover, self.boton_papelera,
                         self.boton_quitar, self.boton_analizar,
-                        self.destino):
+                        self.boton_definitivo, self.selector, self.destino):
             control.disabled = si
         self.panel_op.visible = si
         self.acciones.visible = (not si) and bool(self.seleccion)
         self.boton_cancelar.disabled = False
 
     def _ejecutar(self, titulo_op: str, funcion, rutas, *extra,
-                  deshacer: bool = False) -> None:
+                  deshacer: bool = False,
+                  tamanos: dict[str, int] | None = None) -> None:
         if self.ocupado:
             return
         self.cancelar_peticion = False
+        # Copia: la seleccion cambia de seccion y se vacia por el camino.
+        tamanos = dict(tamanos or {})
+        definitivo = funcion is motor.limpiar_definitivo
         self._bloquear(True)
         self.texto_op.value = f"{titulo_op}: preparando..."
         self.detalle_op.value = ""
@@ -1505,7 +1724,7 @@ class Discan:
         if deshacer:
             total_bytes = sum(motor.tam_de(d) for _o, d in rutas) or 1
         else:
-            total_bytes = sum(self.seleccion.get(r, 0) for r in rutas) or 1
+            total_bytes = sum(tamanos.get(r, 0) for r in rutas) or 1
         estado = {"ultimo_refresco": 0.0, "bytes_previos": 0,
                   "ultimo_log": 0.0, "ok": 0, "mal": 0}
 
@@ -1514,7 +1733,9 @@ class Discan:
             # un archivo de 2 GB entre veinte pequenos no puede valer 1/21.
             acumulado = estado["bytes_previos"] + hecho
             ahora = time.time()
-            if ahora - estado["ultimo_refresco"] < 0.2 and hecho < tam_archivo:
+            # Sin excepcion para "archivo terminado": con miles de archivos
+            # pequenos eran miles de repintados por segundo.
+            if ahora - estado["ultimo_refresco"] < 0.2:
                 return
             estado["ultimo_refresco"] = ahora
             self.texto_op.value = (f"{titulo_op}: {indice:,} de {total:,} "
@@ -1524,6 +1745,9 @@ class Discan:
                                          f"{humano(tam_archivo)}  -  "
                                          f"{estado['ok']:,} hechos, "
                                          f"{estado['mal']:,} con problemas")
+            else:
+                self.detalle_op.value = (f"{humano(estado['bytes_previos'])} de "
+                                         f"{humano(total_bytes)}")
             self.barra_op.value = min(1.0, acumulado / total_bytes)
             # Tres etiquetas pequenas en vez de toda la pagina.
             seguro_update(self.texto_op)
@@ -1531,18 +1755,19 @@ class Discan:
             seguro_update(self.barra_op)
 
         def fin_archivo(ruta, ok, mensaje):
-            estado["bytes_previos"] += (self.seleccion.get(ruta, 0)
-                                        if not deshacer else 0)
+            estado["bytes_previos"] += tamanos.get(ruta, 0)
             nombre = os.path.basename(ruta.rstrip("\\/"))
             if ok:
                 estado["ok"] += 1
                 if deshacer:
                     self.procesados.discard(mensaje)
                 else:
-                    self.procesados.add(ruta)
+                    if not definitivo:
+                        self.procesados.add(ruta)
                     if funcion is motor.mover:
                         self.movimientos.append((ruta, mensaje))
-                self.anotar(True, f"{nombre} -> {mensaje}")
+                if not definitivo:     # el diario los tiene uno a uno
+                    self.anotar(True, f"{nombre} -> {mensaje}")
             else:
                 estado["mal"] += 1
                 self.anotar(False, f"{nombre}: {mensaje}")
@@ -1556,10 +1781,12 @@ class Discan:
 
         def tarea():
             try:
-                hechos, fallos = funcion(
-                    rutas, *extra, progreso=progreso, fin_archivo=fin_archivo,
-                    cancelado=lambda: self.cancelar_peticion,
-                    diario=self.diario)
+                with self.diario.seguido():
+                    hechos, fallos = funcion(
+                        rutas, *extra, progreso=progreso,
+                        fin_archivo=fin_archivo,
+                        cancelado=lambda: self.cancelar_peticion,
+                        diario=self.diario)
             except motor.ErrorAccion as exc:
                 self.anotar(False, str(exc))
                 self._bloquear(False)
@@ -1576,8 +1803,9 @@ class Discan:
                 return
 
             if deshacer:
+                devueltos = set(hechos)
                 self.movimientos = [p for p in self.movimientos
-                                    if p[1] not in set(hechos)]
+                                    if p[1] not in devueltos]
             else:
                 # Lo procesado desaparece de los datos, asi que no puede volver
                 # a seleccionarse ni contarse en las estadisticas.
@@ -1587,8 +1815,9 @@ class Discan:
                     # Con una carpeta se va todo lo que tenia dentro.
                     fuera.update(a.ruta for a in self.datos.resultado.archivos
                                  if motor.esta_en(a.ruta, carpetas))
-                for r in hechos:
-                    self.seleccion.pop(r, None)
+                for marcados in self.selecciones.values():
+                    for r in fuera & marcados.keys():
+                        del marcados[r]
                 d = self.datos
                 if d.resultado:
                     d.resultado.archivos = [a for a in d.resultado.archivos
@@ -1608,14 +1837,23 @@ class Discan:
                 self.datos.papelera = motor.papelera_info()
 
             self._invalidar_cache()
+            liberado = sum(tamanos.get(r, 0) for r in hechos)
+            if definitivo:
+                self.anotar(True, f"{len(hechos):,} archivos de basura borrados, "
+                                  f"{humano(liberado)} liberados")
             self.barra_op.value = 1
             self._bloquear(False)
             self.refrescar_discos()
+            self.refrescar_unidades()
             self.pintar_seccion(actualizar=False)
             self.refrescar_acciones()
             self.page.update()
 
-            if fallos:
+            if definitivo:
+                resto = (f" {len(fallos):,} se han saltado, normalmente por "
+                         f"estar en uso." if fallos else "")
+                self.aviso(f"{humano(liberado)} liberados.{resto}")
+            elif fallos:
                 self.aviso(f"{len(hechos)} hechos, {len(fallos)} con problemas. "
                            f"Mira la seccion Actividad.", PELIGRO)
             elif funcion is motor.a_papelera and hechos:

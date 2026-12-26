@@ -19,9 +19,12 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -315,6 +318,10 @@ CAT_LOG = "Registros y volcados"
 CAT_RESTOS = "Descargas a medias"
 CAT_INSTALADORES = "Instaladores antiguos"
 
+# Lo que los programas rehacen solos: lo unico que se puede borrar sin pasar
+# por la papelera. Lo de Descargas lo bajo el usuario y va siempre a ella.
+CATS_DEFINITIVAS = (CAT_TEMP, CAT_CACHE, CAT_LOG)
+
 
 def _raices_basura() -> list[tuple[str, str]]:
     """Carpetas que son basura enteras, con su categoria."""
@@ -400,7 +407,7 @@ COMPONENTES_CACHE = {
     "cachestorage", "cacheddata", "cachedextensions", "cachedextensionvsixs",
     "shadercache", "dawncache", "graphitedawncache", "startupcache",
     "crashpad", "thumbnails", "js cache", "media cache", "application cache",
-    "service worker", "gpu cache", "component_crx_cache", "blob_storage",
+    "gpu cache", "component_crx_cache",
 }
 
 RAICES_BASURA = _raices_basura()
@@ -447,6 +454,8 @@ def _categoria_basura_n(rn: str, ext: str, dias: int) -> str | None:
     """
     for base, cat in RAICES_BASURA_N:
         if _bajo_n(rn, base):
+            if cat == CAT_TEMP and dias < 1:
+                return None      # de hoy: algun programa puede estar usandolo
             # Dentro de temporales, un .log o un .dmp se cuenta como registro
             # para que el usuario vea agrupado de que se trata.
             if cat == CAT_TEMP and ext in (".log", ".dmp", ".etl"):
@@ -586,6 +595,17 @@ def clasificar_basura(a: Archivo) -> str | None:
 # Recorrido del disco
 # --------------------------------------------------------------------------
 
+# Una union (junction) o un punto de montaje parecen carpetas normales pero
+# llevan a otro sitio. Seguirlas cuenta dos veces lo mismo y, peor, haria
+# pasar por temporal lo que solo esta enlazado desde una carpeta temporal.
+_ETIQUETAS_ENLACE = (0xA0000003, 0xA000000C)      # MOUNT_POINT y SYMLINK
+
+
+def _es_enlace(st) -> bool:
+    return (stat.S_ISLNK(st.st_mode)
+            or getattr(st, "st_reparse_tag", 0) in _ETIQUETAS_ENLACE)
+
+
 class Escaner:
     """Recorre carpetas con os.scandir (mucho mas rapido que os.walk)."""
 
@@ -619,8 +639,10 @@ class Escaner:
                         if self.cancelado:
                             break
                         try:
-                            # follow_symlinks=False evita bucles por junctions
                             if entrada.is_dir(follow_symlinks=False):
+                                if ES_WINDOWS and _es_enlace(
+                                        entrada.stat(follow_symlinks=False)):
+                                    continue
                                 pendientes.append(entrada.path)
                             elif entrada.is_file(follow_symlinks=False):
                                 st = entrada.stat(follow_symlinks=False)
@@ -1366,6 +1388,27 @@ class Diario:
     def __init__(self, ruta: Path | None = None) -> None:
         self.ruta = ruta or (carpeta_datos() / "actividad.jsonl")
         self.disponible = True
+        self._abierto = None
+        self._volcado = 0.0
+
+    @contextmanager
+    def seguido(self):
+        """Mantiene el archivo abierto mientras dura una operacion. Abrirlo
+        y cerrarlo por cada linea son minutos con cientos de miles. Se
+        vuelca a disco cada segundo, para no perder el rastro si algo falla."""
+        try:
+            self._abierto = open(self.ruta, "a", encoding="utf-8")
+        except OSError:
+            self._abierto = None
+        try:
+            yield self
+        finally:
+            f, self._abierto = self._abierto, None
+            if f:
+                try:
+                    f.close()
+                except OSError:
+                    self.disponible = False
 
     def anotar(self, accion: str, origen: str, destino: str = "",
                ok: bool = True, detalle: str = "") -> None:
@@ -1376,9 +1419,16 @@ class Diario:
             "accion": accion, "origen": origen, "destino": destino,
             "ok": ok, "detalle": detalle,
         }
+        texto = json.dumps(linea, ensure_ascii=False) + "\n"
         try:
+            if self._abierto:
+                self._abierto.write(texto)
+                if time.time() - self._volcado > 1:
+                    self._volcado = time.time()
+                    self._abierto.flush()
+                return
             with open(self.ruta, "a", encoding="utf-8") as f:
-                f.write(json.dumps(linea, ensure_ascii=False) + "\n")
+                f.write(texto)
         except OSError:
             self.disponible = False
 
@@ -1573,6 +1623,174 @@ def a_papelera(rutas, progreso=None, fin_archivo=None, cancelado=None,
             progreso(min(hechas, total), total,
                      os.path.basename(grupo[-1]), 1, 1)
     return hechos, fallos
+
+
+def _raiz_basura(rn: str) -> str:
+    """Carpeta conocida de basura de la que cuelga una ruta normalizada."""
+    for base, _cat in RAICES_BASURA_N:
+        if _bajo_n(rn, base):
+            return base
+    for base in BASES_CACHE_N:
+        if _bajo_n(rn, base):
+            return base
+    return ""
+
+
+def limpiar_definitivo(rutas, progreso=None, fin_archivo=None, cancelado=None,
+                       diario: Diario | None = None, hilos: int = 8,
+                       lote: int = 1000):
+    """Borra SIN papelera, y solo temporales, caches y registros.
+
+    La papelera de Windows no esta hecha para cientos de miles de archivos:
+    tarda horas y el espacio no se libera hasta vaciarla. Como aqui no hay
+    vuelta atras, no se fia de lo que le pasen: cada archivo se vuelve a
+    comprobar justo antes, sobre su ruta real, por si algun tramo es un
+    enlace que lleva fuera de la carpeta de basura.
+
+    Devuelve (rutas borradas, mensajes de error).
+    """
+    reales: dict[str, bool] = {}      # carpeta -> sigue dentro de su raiz
+    raices: dict[str, str] = {}
+
+    def dentro(carpeta: str) -> bool:
+        ok = reales.get(carpeta)
+        if ok is None:
+            raiz = _raiz_basura(_norm(carpeta))
+            if raiz and raiz not in raices:
+                raices[raiz] = _norm(os.path.realpath(raiz))
+            ok = bool(raiz) and _bajo_n(
+                _norm(os.path.realpath(carpeta)),
+                raices[raiz] + _norm(carpeta)[len(raiz):])
+            reales[carpeta] = ok
+        return ok
+
+    def borrar(r: str) -> str:
+        """"" si se borro; si no, el motivo."""
+        try:
+            st = os.lstat(ruta_larga(r))
+            # La fecha de acceso no sirve aqui: el propio analisis la cambia.
+            fecha = max(st.st_mtime, st.st_ctime) if ES_WINDOWS else st.st_mtime
+            nivel, _motivo, cat = evaluar(
+                r, None, getattr(st, "st_file_attributes", 0),
+                int((time.time() - fecha) / 86400))
+            if (nivel != SEGURO or cat not in CATS_DEFINITIVAS
+                    or _es_enlace(st) or not dentro(os.path.dirname(r))):
+                return "ya no es basura reconocida, no se toca"
+            _borrar_archivo(r)
+            return ""
+        except FileNotFoundError:
+            return "ya no existe"
+        except OSError as exc:
+            return explicar_error(exc)
+
+    hechos, fallos = [], []
+    carpetas: set[str] = set()
+    total = len(rutas)
+    vistos = 0
+    with ThreadPoolExecutor(hilos) as grupo:
+        for i in range(0, total, lote):
+            if cancelado and cancelado():
+                fallos.append("Cancelado por el usuario")
+                break
+            trozo = rutas[i:i + lote]
+            # El orden de map es el de entrada: el resto va en un solo hilo.
+            for r, error in zip(trozo, grupo.map(borrar, trozo, chunksize=1)):
+                if error:
+                    fallos.append(f"{os.path.basename(r)}: {error}")
+                else:
+                    hechos.append(r)
+                    carpetas.add(os.path.dirname(r))
+                    if diario:
+                        diario.anotar("borrar", r)
+                if fin_archivo:
+                    fin_archivo(r, not error, error or "borrado")
+            vistos += len(trozo)
+            if progreso:
+                progreso(vistos, total, os.path.basename(trozo[-1]), 1, 1)
+
+    # Carpetas que se han quedado vacias. rmdir falla si queda algo dentro,
+    # asi que no puede llevarse nada. Las raices se conservan.
+    for c in sorted(carpetas, key=len, reverse=True):
+        while _raiz_basura(_norm(c)) not in ("", _norm(c)):
+            try:
+                os.rmdir(ruta_larga(c))
+            except OSError:
+                break
+            c = os.path.dirname(c)
+    return hechos, fallos
+
+
+# Borrar la cache de un programa abierto puede dejar su perfil a medias.
+_DUENOS_CACHE = (
+    ("chrome.exe", "/google/chrome/", "Chrome"),
+    ("msedge.exe", "/microsoft/edge/", "Edge"),
+    ("brave.exe", "/bravesoftware/", "Brave"),
+    ("vivaldi.exe", "/vivaldi/", "Vivaldi"),
+    ("opera.exe", "/opera software/", "Opera"),
+    ("firefox.exe", "/mozilla/firefox/", "Firefox"),
+    ("discord.exe", "/discord/", "Discord"),
+    ("slack.exe", "/slack/", "Slack"),
+    ("spotify.exe", "/spotify/", "Spotify"),
+    ("code.exe", "/roaming/code/", "Visual Studio Code"),
+)
+
+
+def duenos_abiertos(rutas) -> list[str]:
+    """Programas en marcha cuya cache esta entre `rutas`."""
+    if not ES_WINDOWS:
+        return []
+    try:
+        salida = subprocess.run(
+            ["tasklist", "/fo", "csv", "/nh"], capture_output=True, timeout=15,
+            creationflags=0x08000000).stdout.decode("ascii", "ignore").lower()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return _duenos_en_marcha(rutas, salida)
+
+
+def _duenos_en_marcha(rutas, procesos: str) -> list[str]:
+    activos = [(t, n) for exe, t, n in _DUENOS_CACHE if f'"{exe}"' in procesos]
+    if not activos:
+        return []
+    carpetas = {_norm(r).rpartition("/")[0] + "/" for r in rutas}
+    return [n for t, n in activos if any(t in c for c in carpetas)]
+
+
+# --------------------------------------------------------------------------
+# Que se puede mover sin estropear nada
+# --------------------------------------------------------------------------
+
+_TIENDAS = (("/steamapps/", "Steam"), ("/epic games/", "Epic Games"),
+            ("/xboxgames/", "la aplicacion Xbox"),
+            ("/gog galaxy/", "GOG Galaxy"))
+
+
+def carpetas_de_programas(programas: list[Programa]) -> dict[str, str]:
+    """{carpeta normalizada: nombre}. Se ignoran las que no son propias de un
+    programa, como la raiz de una unidad: marcarian media unidad como suya."""
+    casa = _norm(str(Path.home()))
+    fuera = {}
+    for p in programas:
+        n = _norm(p.ubicacion)
+        if n.count("/") >= 1 and not _bajo_n(casa, n):
+            fuera[n] = p.nombre
+    return fuera
+
+
+def no_mover(ruta: str, carpetas: dict[str, str]) -> str:
+    """Motivo por el que mover ese archivo romperia algo, o ""."""
+    rn = _norm(ruta)
+    for tramo, tienda in _TIENDAS:
+        if tramo in rn:
+            return f"es de un juego: muevelo desde {tienda}, no desde aqui"
+    n = rn
+    while "/" in n:
+        n = n.rpartition("/")[0]
+        if n in carpetas:
+            return f"forma parte de {carpetas[n]}: moverlo lo estropearia"
+    if "/appdata/" in rn or "/programdata/" in rn:
+        return "lo usa un programa instalado: moverlo puede estropearlo"
+    return ""
 
 
 def mismo_volumen(a: str, b: str) -> bool:
