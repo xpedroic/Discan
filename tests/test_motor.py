@@ -62,7 +62,8 @@ class Basura(unittest.TestCase):
         (r"D:\Otra\video.crdownload", 400, motor.CAT_RESTOS),
         (r"D:\Otra\video.crdownload", 2, None),
         (r"D:\Proyectos\temp\salida.log", 400, None),
-        (r"C:\Users\ana\AppData\Local\Temp\x.bin", 0, motor.CAT_TEMP),
+        (r"C:\Users\ana\AppData\Local\Temp\x.bin", 1, motor.CAT_TEMP),
+        (r"C:\Users\ana\AppData\Local\Temp\x.bin", 0, None),
     ]
 
     def test_tabla(self):
@@ -129,7 +130,7 @@ class UltimasCopias(ConCarpeta):
             motor.ultimas_copias([carpeta, b.ruta], [[a, b]]), set())
 
     def test_si_todas_son_basura_se_pueden_perder(self):
-        a, b = self.archivo("t/f"), self.archivo("t/g")
+        a, b = self.archivo("t/f", dias=3), self.archivo("t/g", dias=3)
         with mock.patch.object(motor, "RAICES_BASURA_N",
                                [(motor._norm(self.base), motor.CAT_TEMP)]):
             self.assertEqual(
@@ -314,6 +315,83 @@ class Duplicados(ConCarpeta):
             [a, b], tam_min=1, al_leer=lambda n, t: avance.append(n),
             cancelado=lambda: len(avance) >= 2), [])
         self.assertEqual(len(avance), 2)
+
+
+class LimpiarDefinitivo(ConCarpeta):
+    def setUp(self):
+        super().setUp()
+        self.temp = os.path.join(self.base, "temp")
+        os.makedirs(self.temp)
+        p = mock.patch.object(motor, "RAICES_BASURA_N",
+                              [(motor._norm(self.temp), motor.CAT_TEMP)])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_borra_y_quita_carpetas_vacias_pero_no_la_raiz(self):
+        rutas = [self.crear(f"temp/a/b/{i}", dias=3) for i in range(5)]
+        rutas.append(self.crear("temp/c/1", dias=3))
+        self.crear("temp/c/reciente")
+        hechos, fallos = motor.limpiar_definitivo(rutas, lote=2)
+        self.assertEqual((sorted(hechos), fallos), (sorted(rutas), []))
+        self.assertEqual(os.listdir(self.temp), ["c"])
+        self.assertEqual(os.listdir(os.path.join(self.temp, "c")), ["reciente"])
+
+    def test_no_toca_lo_que_no_es_basura(self):
+        rutas = [self.crear("docs/tesis.txt", dias=900),
+                 self.crear("temp/de-hoy"),
+                 self.crear("Descargas/viejo setup.exe", dias=900),
+                 self.crear("temp/disco.vhdx", dias=900)]
+        hechos, fallos = motor.limpiar_definitivo(rutas)
+        self.assertEqual((hechos, len(fallos)), ([], 4))
+        self.assertTrue(all(os.path.exists(r) for r in rutas))
+
+    def test_no_sigue_enlaces_hacia_fuera(self):
+        fuera = self.crear("docs/tesis.txt", dias=900)
+        enlace = os.path.join(self.temp, "enlace")
+        try:
+            os.symlink(os.path.join(self.base, "docs"), enlace)
+        except OSError:
+            self.skipTest("sin permiso para crear enlaces")
+        hechos, fallos = motor.limpiar_definitivo(
+            [os.path.join(enlace, "tesis.txt")])
+        self.assertEqual((hechos, len(fallos)), ([], 1))
+        self.assertTrue(os.path.exists(fuera))
+
+    def test_se_cancela_y_queda_en_el_diario(self):
+        rutas = [self.crear(f"temp/{i}", dias=3) for i in range(6)]
+        diario = motor.Diario(motor.Path(self.base) / "diario")
+        vistos = []
+        with diario.seguido():
+            hechos, _f = motor.limpiar_definitivo(
+                rutas, lote=2, diario=diario,
+                fin_archivo=lambda *e: vistos.append(e),
+                cancelado=lambda: len(vistos) >= 4)
+        self.assertEqual(len(hechos), 4)
+        lineas = diario.ruta.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lineas), 4)
+
+
+class NoMover(unittest.TestCase):
+    def test_programas_juegos_y_datos(self):
+        carpetas = motor.carpetas_de_programas([
+            Programa("Editor", ubicacion="D:\\Apps\\Editor\\"),
+            Programa("Raro", ubicacion="D:\\"), Programa("Sin ruta")])
+        self.assertEqual(carpetas, {"d:/apps/editor": "Editor"})
+        for ruta, mueve in (
+                (r"D:\Apps\Editor\datos\x.pak", False),
+                (r"D:\Apps\Editor2\x.pak", True),
+                (r"D:\SteamLibrary\steamapps\common\J\x.pak", False),
+                (r"C:\Users\ana\AppData\Local\Algo\x.bin", False),
+                (r"C:\Users\ana\Videos\boda.mp4", True)):
+            with self.subTest(ruta=ruta):
+                self.assertEqual(motor.no_mover(ruta, carpetas) == "", mueve)
+
+    def test_navegador_abierto(self):
+        r = [r"C:\Users\ana\AppData\Local\Google\Chrome\User Data\Default\Cache\f"]
+        self.assertEqual(
+            motor._duenos_en_marcha(r, '"chrome.exe","12"\n"msedge.exe","3"'),
+            ["Chrome"])
+        self.assertEqual(motor._duenos_en_marcha(r, '"msedge.exe","3"'), [])
 
 
 class UnidadExtraible(unittest.TestCase):

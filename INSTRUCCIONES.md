@@ -153,7 +153,9 @@ python -m unittest discover tests
 
 - **Resumen**: espacio recuperable, reparto por carpeta y por tipo, y el
   tamano de la papelera con un boton para vaciarla.
-- **Archivos grandes**: los 200 mayores.
+- **Archivos grandes**: los 200 mayores, para llevarlos a otra unidad. Aqui
+  y en la seccion siguiente solo se puede mover, no borrar. "Seleccionar
+  todo" deja fuera la basura y lo que pertenece a programas y juegos.
 - **Sin abrir hace tiempo**: mas de 20 MB y un ano sin actividad. Estos son
   para mover a otra unidad, no para borrar.
 - **Duplicados**: comparacion en tres pasadas (tamano, primer MB, archivo
@@ -182,6 +184,9 @@ menor" signifique lo mismo en los dos niveles.
 A la derecha del titulo hay un cuadro de busqueda: escribe parte de un
 nombre o de una ruta y la lista se reduce a lo que coincide. Se aplica
 sobre la lista completa, no solo sobre lo que se ve en pantalla.
+
+**Cada seccion tiene su propia seleccion.** Lo que marcas para mover en
+Archivos grandes no se ve afectado por lo que borres en Basura.
 
 **Solo se dibujan 150 filas de golpe.** Al final de la lista hay un
 "Mostrar 150 mas". No es una limitacion: construir miles de filas deja la
@@ -316,11 +321,26 @@ Si quieres anadir una ubicacion nueva, editala en `_raices_basura()` o en
 por subcadena se aplica a **todas** las rutas del disco, y ahi es donde
 estos programas se llevan por delante cosas que no debian.
 
+### Borrar definitivamente
+
+La papelera no esta hecha para cientos de miles de archivos: tarda horas y
+el espacio no se libera hasta vaciarla. Por eso los temporales, las caches y
+los registros tienen ademas un boton que los borra **sin papelera y sin
+vuelta atras**, tambien accesible desde el Resumen. Sus limites:
+
+- Solo vale para esas tres categorias. Lo de Descargas va siempre a la
+  papelera, y tus archivos tambien.
+- Cada archivo se vuelve a comprobar justo antes de borrarlo, siguiendo su
+  ruta real: un enlace dentro de Temp no puede llevar a tus documentos.
+- Los temporales de menos de un dia no se tocan: puede estar usandolos un
+  instalador.
+- Lo que este en uso se salta y se cuenta al final.
+
 ### Caches de navegador
 
 Borrar la cache de Chrome o Edge con el navegador **abierto** puede dejar
-su perfil en un estado raro. Cierra el navegador antes. Discan todavia no
-lo comprueba por ti.
+su perfil en un estado raro. Discan te avisa si lo detecta en marcha antes
+de un borrado definitivo: cierralo y repite.
 
 ---
 
@@ -355,7 +375,9 @@ desde el Explorador. Hasta entonces no se libera ni un byte.
 
 ## 10. Lo que el programa nunca hace
 
-- **No borra directamente**: todo va a la papelera del sistema. Con dos
+- **No borra tus archivos directamente**: van a la papelera del sistema. Lo
+  unico que se puede borrar sin papelera son temporales, caches y registros,
+  y solo si pulsas ese boton (apartado 8). Hay ademas dos
   excepciones que no dependen de Discan sino de Windows, y que el programa
   detecta y te avisa antes de continuar:
   - en **unidades de red, memorias USB y discos FAT32/exFAT** no hay
@@ -430,14 +452,13 @@ Por orden de utilidad, para cuando te apetezca seguir:
    casi todo lo demas, empezando por `motor.mover()`.
 2. **Lista de exclusiones** editable por el usuario y guardada entre
    sesiones (carpetas que nunca se analizan ni se ofrecen).
-3. **Avisar si el navegador esta abierto** antes de tocar su cache.
-4. **Leer la MFT de NTFS** en vez de recorrer con `scandir`. Es lo que
+3. **Leer la MFT de NTFS** en vez de recorrer con `scandir`. Es lo que
    hace que WizTree tarde segundos donde esto tarda minutos. Ya se pide
    administrador, que es el unico requisito.
-5. **Treemap** del reparto del disco: es la vista que hace que se entienda
+4. **Treemap** del reparto del disco: es la vista que hace que se entienda
    de un vistazo.
-6. **Exportar el informe** a CSV o HTML.
-7. **Firmar el ejecutable.** Sin firma, SmartScreen lo marca al abrirlo y
+5. **Exportar el informe** a CSV o HTML.
+6. **Firmar el ejecutable.** Sin firma, SmartScreen lo marca al abrirlo y
    algun antivirus puede dar un falso positivo. Un certificado de firma de
    codigo es de pago.
 
